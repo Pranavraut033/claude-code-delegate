@@ -61,10 +61,12 @@ planning. Explore unfamiliar code with an Explore subagent, not by reading it al
 - **Check the record:** `delegate_scoreboard()` gives per model `first_round_pass`, `avg_rounds`, time, tokens
   and `avg_rating`. Where a row is not `thin` (5+ jobs), let it overrule the rules above: a cheap model that
   passes the tier's kind of work goes first, one that keeps failing gets skipped.
-- **Opus consent, once per session.** The first time a plan has an `opus` cluster, ask the user with
-  AskUserQuestion ("Use Opus workers for creative clusters this session?" — Yes / No, use Sonnet), before any
-  dispatch. Their answer stands for the rest of the session: never ask again, even for later jobs. On no,
-  re-tier those clusters to `sonnet`. Already running on Opus with one creative cluster → do it here instead.
+- **Opus consent: you ask, the user never has to bring it up.** Tier every creative cluster `opus` on your own,
+  whether or not the user mentioned Opus. The server asks for you: the first `model="opus"` start of the session
+  returns `ask_user` and starts nothing. Ask that question once with AskUserQuestion, then start again with
+  `opus_ok=true|false`. The server keeps the answer for the whole session (every later `/delegate` call, even
+  after compaction), so never ask twice; after a no it runs those clusters on Sonnet and says so in `model_note`.
+  Already running on Opus with one creative cluster → do it here instead.
 - Write the plan to `.claude/plans/<slug>.md`: per cluster the tier, files it owns, tasks, acceptance checks and
   dependencies. The plan becomes the briefs.
 - Before dispatch, run `git status` and tell the user which files with uncommitted work the workers will touch.
@@ -74,7 +76,7 @@ planning. Explore unfamiliar code with an Explore subagent, not by reading it al
 
 ## 2. Write the brief and the checks
 
-`delegate_start(brief, cwd, allowed_files, backend="subagent"|"agy", model="haiku"|"sonnet"|"opus", checks=[…],
+`delegate_start(brief, cwd, allowed_files, backend="subagent"|"agy", model="haiku"|"sonnet"|"opus", opus_ok=…, checks=[…],
 commands=[…], protect=[…], outputs=[…], lend=[…])`. The server wraps the brief in the guard (scope, exact
 commands, stay on task, no code smuggled into files a command runs, report shape) — don't repeat those.
 

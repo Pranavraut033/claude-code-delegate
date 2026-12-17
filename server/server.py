@@ -30,6 +30,7 @@ CLAUDE_JSON = Path.home() / ".claude.json"
 DEFAULT_LEND = ("ponytail",)  # skills every job borrows unless the caller passes lend=[]
 DEFAULT_FAMILIES = ("hydrogen", "flash")  # agy default worker: newest of the first family `agy models` lists
 _MODELS = []  # `agy models` slugs, read once per server process
+OPUS_OK = {}  # {"ok": bool} once the user answered: one server process = one Claude session
 WRITE_TOOLS = {"replace_file_content", "multi_replace_file_content", "write_to_file", "sed_file",
                "notebook_edit"}
 LOW_PCT = 20  # delegate_start flags a pool below this
@@ -549,7 +550,8 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
                    model: str | None = None, checks: list[str] | None = None, commands: list[str] | None = None,
                    protect: list[str] | None = None, outputs: list[str] | None = None,
                    lend: list[str] | None = None, timeout_s: int = 3600, network: bool = False,
-                   check_timeout_s: int = 600, mcp: list[str] | None = None, handoff: bool = False) -> dict:
+                   check_timeout_s: int = 600, mcp: list[str] | None = None, handoff: bool = False,
+                   opus_ok: bool | None = None) -> dict:
     """Start a worker on a work package (several related tasks), in place in `cwd` (absolute path).
     backend="subagent" (default): a Claude Code subagent does the work. Nothing is launched here: the job is
     snapshotted, the guarded brief is written to a file, and you get `agent` — pass its fields to the Agent tool
@@ -576,7 +578,10 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
     live view that ends with the checks and the verdict) and end your turn; the agy session ends by
     itself after this round (delegate_resume restarts it on the same conversation). `outputs`: files, folders
     or globs the brief's commands write (a renderer's timeline, a log, a mix); they are not flagged as
-    unattributed or out of scope, and agy is told not to edit them with its file tools."""
+    unattributed or out of scope, and agy is told not to edit them with its file tools. `opus_ok`: the user's
+    answer to "may creative clusters use Opus workers this session?" — pass it once, after asking; the server
+    remembers it for the session. model="opus" before any answer returns `ask_user` and starts nothing; after
+    a no it runs on sonnet."""
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if backend not in ("subagent", "agy"):
         return {"error": f"backend must be 'subagent' or 'agy', not {backend!r}"}
@@ -586,6 +591,16 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
         if not model:
             return {"error": note}
     model = model or "haiku"
+    if opus_ok is not None:
+        OPUS_OK["ok"] = opus_ok
+    opus_note = None
+    if backend == "subagent" and model == "opus":
+        if "ok" not in OPUS_OK:
+            return {"ask_user": "Use Opus workers for creative clusters this session? (Yes / No, use Sonnet)",
+                    "then": "ask once with AskUserQuestion, then call delegate_start again with opus_ok=true|false; "
+                            "the answer holds for every later job this session"}
+        if not OPUS_OK["ok"]:
+            model, opus_note = "sonnet", "the user declined Opus this session: running on sonnet"
     if backend == "subagent" and model not in ("haiku", "sonnet", "opus"):
         return {"error": f"subagent model must be 'haiku', 'sonnet' or 'opus', not {model!r}"}
     if not os.path.isdir(cwd):
@@ -611,7 +626,10 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
     except FileNotFoundError as e:
         return {"error": str(e)}
     if backend == "subagent":
-        return _start_subagent(m, brief, top)
+        out = _start_subagent(m, brief, top)
+        if opus_note:
+            out["model_note"] = opus_note
+        return out
     _gc_borrowed()
     if mcp:
         try:
@@ -1464,6 +1482,14 @@ def _selftest_subagent():
             assert v["protected_changed"] == [] and v["sibling"] == {"test_a.py": "sib"}, v
             shutil.rmtree(JOBS / "sib")
             assert "checks" in delegate_start("x", str(repo), ["a.py"], backend="agy", lend=[])["error"]
+            OPUS_OK.clear()
+            assert "ask_user" in delegate_start("x", str(repo), ["a.py"], model="opus", lend=[])
+            o = delegate_start("x", str(repo), ["a.py"], model="opus", lend=[], opus_ok=False)
+            assert o["agent"]["model"] == "sonnet" and "declined" in o["model_note"], o
+            assert delegate_start("x", str(repo), ["a.py"], model="opus", lend=[])["agent"]["model"] == "sonnet"
+            o = delegate_start("x", str(repo), ["a.py"], model="opus", lend=[], opus_ok=True)
+            assert o["agent"]["model"] == "opus" and "model_note" not in o, o
+            OPUS_OK.clear()
             r2 = delegate_resume(job, "Fix it.")
             m2 = _load(job); m2["rounds"][-1]["started"] = (now + timedelta(seconds=10)).timestamp(); _save(m2)
             assert r2["round"] == 2 and delegate_status(job)["state"] == "running", r2  # round 1's handback is old
