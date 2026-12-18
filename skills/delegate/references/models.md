@@ -92,6 +92,33 @@ measured:* Flash on a 30–60 min package; add the first such row to the timing 
 
 ---
 
+## Tier map: agy models ↔ Claude (2026-12-19, `server/models.json`)
+
+`model="haiku"|"sonnet"|"opus"` on an agy job means: **the cheapest agy model whose Artificial Analysis
+Intelligence Index score is at least that Claude tier's score at the reference effort (high)**. "Cheapest" =
+lowest output price, then lowest effort (fewer thinking tokens), then highest score. Scores are per effort, read
+from the comparison tables on artificialanalysis.ai/models/<model> on 2026-12-19 (one index version).
+
+| Effort | Helium | Hydrogen | Neon | Carbon | Haiku 5.5 | Sonnet 5.5 | Opus 5.5 |
+|---|---|---|---|---|---|---|---|
+| low | 25 | 22 | 39 | 50 | 17 | 23 | 32 |
+| medium | 40 | 36 | 51 | 53 | 22 | 28 | 45 |
+| **high** | **50** | **47** | **57** | **55** | **26** | **38** | **48** |
+| xhigh | 55 | 50 | 59 | — | 31 | 46 | 54 |
+| max | — | — | — | — | 34 | 52 | 55 |
+| $ out per M | 7.5 | 7.5 | 15 | 20 | 0.5 | 10 | 20 |
+
+Result today: **haiku → Helium medium (40 ≥ 26), sonnet → Helium medium (40 ≥ 38), opus → Helium high (50 ≥ 48).**
+Helium is the cheapest family and clears all three Claude tiers, so Neon and Carbon are picked by name, for work
+above Opus 5.5's level (Neon high 57, xhigh 59) or when low effort must stay strong (Carbon low 50 beats
+Helium low 25). Earlier headline numbers (Helium 55, Opus 55) compared xhigh with Claude's max; at high the gap is
+larger (Helium 50 vs Opus 48, Sonnet 38, Haiku 26), and Claude falls off faster at lower efforts.
+
+Caveats: the index is a general reasoning/agentic score, not our delegate pass rate. `delegate_scoreboard()` is
+the check: once an agy model has 5+ jobs there, trust its first-round pass over the index. Flash and Argon are
+gone from agy; stale slugs resolve to the haiku and sonnet tiers. When `delegate_usage().unmapped` lists a new
+family, add its scores and price to `models.json` or tier picks will never choose it.
+
 ## gemini-4-hydrogen (low / medium / high / xhigh)
 
 **Official** (agy changelog 1.5.8, 1.5.10): added to `--model` in agy 1.5.8; agy's Orchestrator model plans
@@ -186,3 +213,4 @@ Don't spend it on packages Flash can do — the weekly quota is limited.
 - 2026-11-17: v0.10.0 — `delegate_scoreboard` (per-model record from stored verdicts; 236 verdicts at launch) and `delegate_rate` (1–5 quality rating, Opus/Fable orchestrators only). At launch, first-round pass: Argon-medium 0.94 (32 jobs), Flash-high 0.90 (10), Haiku 0.85 (20), Sonnet 0.79 (125); Hydrogen 4 jobs, too thin. Verdicts now list files an overlapping job in the repo owns under `sibling` instead of `out_of_scope` (104 of 116 out-of-scope verdicts had a sibling job; replayed: first-round clean 66 → 97 of 200).
 - 2026-11-17: v0.11.0 — agy jobs need `checks` (`[]` to opt out): 9 of 32 Argon jobs had none. Protected files a parallel job owns go to `sibling`. Audit of the 6 historical `protected_changed` (all Sonnet): none were worker edits (workers only read or ran the checkers); 2 were a sibling job's files, 4 were checkers changed mid-run outside the worker.
 - 2026-12-18: v0.12.0 — Opus consent moves to the server: the orchestrator tiers creative clusters `opus` unprompted; the first `model="opus"` start returns `ask_user`, `opus_ok` records the answer for the session (per server process), and a no runs those clusters on Sonnet.
+- 2026-12-19: v0.13.0 — agy now lists Helium, Neon, Carbon, Hydrogen (no Flash/Argon; Helium slugs have no version). Added `server/models.json` (per-effort Artificial Analysis scores and prices; Claude tiers' scores) and tier names as `model` for agy jobs: the cheapest agy model at least as smart as the tier at high effort. `delegate_usage` reports each tier's pick and `unmapped` families.

@@ -55,7 +55,9 @@ planning. Explore unfamiliar code with an Explore subagent, not by reading it al
   touches them.
 - **Tier each cluster now**, not at dispatch: `haiku` = apply a fixed, already-decided pattern, no design calls,
   no unfamiliar contracts; `sonnet` = diagnosis, ambiguity, multi-step changes where a check can fail for a
-  non-obvious reason; unsure → `sonnet`. `agy` per `references/agy.md` (Google quota, long unattended runs).
+  non-obvious reason; unsure → `sonnet`. `agy` per `references/agy.md` (Google quota, long unattended runs): give
+  it a tier too, `model="haiku"|"sonnet"|"opus"`: the server picks the cheapest agy model at least as smart as that
+  Claude tier at high effort, by `server/models.json` (today Helium; `"neon"`/`"carbon"` by name for harder work).
   `opus` = creative work where quality of voice and invention is the deliverable: prose, copy, naming
   candidates, story/game/world content, original design writing. Not for code that Sonnet can do.
 - **Check the record:** `delegate_scoreboard()` gives per model `first_round_pass`, `avg_rounds`, time, tokens

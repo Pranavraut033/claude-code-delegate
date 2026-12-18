@@ -28,7 +28,8 @@ SETTINGS = Path.home() / ".gemini/antigravity-cli/settings.json"
 AGY_MCP = Path.home() / ".gemini/config/mcp_config.json"  # agy's global MCP list (CLI, app and IDE share it)
 CLAUDE_JSON = Path.home() / ".claude.json"
 DEFAULT_LEND = ("ponytail",)  # skills every job borrows unless the caller passes lend=[]
-DEFAULT_FAMILIES = ("hydrogen", "flash")  # agy default worker: newest of the first family `agy models` lists
+MODEL_MAP = Path(__file__).with_name("models.json")  # agy family -> Claude tier, plus measured index scores
+EFFORTS = ("low", "medium", "high", "xhigh")
 _MODELS = []  # `agy models` slugs, read once per server process
 OPUS_OK = {}  # {"ok": bool} once the user answered: one server process = one Claude session
 WRITE_TOOLS = {"replace_file_content", "multi_replace_file_content", "write_to_file", "sed_file",
@@ -559,9 +560,9 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
     the worker's completion notice arrives. The worker runs under the session's own permissions. `commands`:
     the exact command lines the brief needs (the checks are added); `protect`: files the checks depend on, which
     the worker is told not to edit and whose hashes go in the verdict (`protected_changed`). backend="agy": the
-    Antigravity CLI does the work (model: an `agy models` slug or a family name such as "flash", "hydrogen" or "argon" for its newest version;
-    default the newest Hydrogen, else Flash; a slug agy dropped resolves to the newest of its family; the
-    agy-only parameters below apply).
+    Antigravity CLI does the work (model: an `agy models` slug, a family name such as "helium", "neon" or "carbon", or a Claude tier
+    "haiku"|"sonnet"|"opus" meaning the cheapest agy model whose index score is at least that tier's; default
+    haiku-tier; a dropped flash/argon slug lands on its tier; the agy-only parameters below apply).
     `brief` says the
     exact change, what done means, and which checks to run. `allowed_files` are the only
     paths agy may edit (absolute, or relative to cwd; a directory or a glob also works).
@@ -804,28 +805,61 @@ def _agy_models():
     return _MODELS
 
 
+def _map():
+    """models.json: families {name: {out_per_M, scores {effort: Artificial Analysis index}}}, claude {tier: scores},
+    reference_effort, legacy {dropped family: tier}. {} if unreadable."""
+    try:
+        return json.loads(MODEL_MAP.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def _gem(slug):
-    """gemini-<version>-<family>-<effort> -> (family, version tuple, effort), else None."""
-    m = re.fullmatch(r"gemini-([\d.]+)-([a-z]+)-(low|medium|high|xhigh)", slug)
-    return m and (m[2], tuple(int(x) for x in m[1].split(".")), m[3])
+    """gemini-[<version>-]<family>-<effort> -> (family, version tuple, effort), else None."""
+    m = re.fullmatch(r"gemini-(?:([\d.]+)-)?([a-z]+)-(low|medium|high|xhigh)", slug)
+    return m and (m[2], tuple(int(x) for x in (m[1] or "0").split(".")), m[3])
+
+
+def _by_tier(tier, avail, cfg):
+    """Cheapest agy model that scores at least as high as Claude `tier` does at the reference effort: lowest
+    output price, then lowest effort (fewer thinking tokens), then highest score. (slug, target) or (None, target)."""
+    fams, ref = cfg.get("families") or {}, cfg.get("reference_effort", "high")
+    target = (cfg.get("claude") or {}).get(tier, {}).get("scores", {}).get(ref)
+    best = []
+    for a in avail:
+        g = _gem(a)
+        sc = g and (fams.get(g[0]) or {}).get("scores", {}).get(g[2])
+        if target is not None and sc is not None and sc >= target:
+            best.append(((fams[g[0]]["out_per_M"], EFFORTS.index(g[2]), -sc), a))
+    return (min(best)[1] if best else None), target
 
 
 def _resolve_model(model, avail):
-    """Pick the agy slug to run. None -> newest model of the first DEFAULT_FAMILIES family available, medium.
-    A family name ("flash", "argon", "hydrogen") -> newest of it, medium. A slug agy no longer lists -> newest
-    of the same family and effort. Returns (slug, note) or (None, error). No list from agy -> as given."""
+    """Pick the agy slug to run. A Claude tier ("haiku"|"sonnet"|"opus"), or None (= haiku), -> the cheapest agy
+    model whose index score at reference_effort is at least that Claude tier's (see _by_tier). A dropped slug of a
+    legacy family (flash, argon) -> its legacy tier. Any other family name -> its newest version at the reference
+    effort; a slug agy dropped -> the same family at the nearest effort. Returns (slug, note) or (None, error).
+    No list from agy -> as given."""
+    cfg = _map()
+    ref = cfg.get("reference_effort", "high")
     if not avail:
-        return model or "gemini-3.8-flash-medium", None
+        return model or f"gemini-helium-{ref}", None
     if model in avail:
         return model, None
     g = _gem(model) if model else None
-    fams = [g[0]] if g else [model] if model else list(DEFAULT_FAMILIES)
-    effort = g[2] if g else "medium"
-    for fam in fams:
-        hits = sorted((_gem(a)[1], a) for a in avail if _gem(a) and _gem(a)[0] == fam and _gem(a)[2] == effort)
+    tier = (model or "haiku") if (not model or model in (cfg.get("claude") or {})) else \
+        ((cfg.get("legacy") or {}).get(g[0]) if g and g[0] not in (cfg.get("families") or {}) else None)
+    if tier:
+        pick, target = _by_tier(tier, avail, cfg)
+        if pick:
+            return pick, f"{model or 'default'} -> {tier} tier (index >= {target} at {ref}): {pick}"
+        return None, f"no agy model scores >= {target} at {ref} for tier {tier!r}; `agy models` lists: {', '.join(avail)}"
+    fam, want = (g[0], g[2]) if g else (model, ref)
+    order = sorted(EFFORTS, key=lambda e: (abs(EFFORTS.index(e) - EFFORTS.index(want)), EFFORTS.index(e)))
+    for eff in order:
+        hits = sorted((_gem(a)[1], a) for a in avail if _gem(a) and _gem(a)[0] == fam and _gem(a)[2] == eff)
         if hits:
-            pick = hits[-1][1]
-            return pick, (f"{model} is not in `agy models`; using {pick}" if g else None)
+            return hits[-1][1], (f"{model} is not in `agy models`; using {hits[-1][1]}" if g else None)
     return None, f"no agy model matches {model!r}; `agy models` lists: {', '.join(avail)}"
 
 
@@ -899,6 +933,17 @@ def delegate_scoreboard(min_jobs: int = 1) -> dict:
     return out
 
 
+def _tier_report():
+    """What each Claude tier resolves to right now (cheapest agy model at least as smart at reference_effort), the
+    map's scores, and families agy lists that models.json has no scores for (a new model: add it, or it is never
+    picked by tier)."""
+    cfg, avail = _map(), _agy_models()
+    fams = {_gem(a)[0] for a in avail if _gem(a)}
+    known = set(cfg.get("families") or {}) | set(cfg.get("legacy") or {})
+    return {"tiers": {t: _by_tier(t, avail, cfg)[0] for t in (cfg.get("claude") or {})},
+            "reference_effort": cfg.get("reference_effort"), "unmapped": sorted(fams - known)}
+
+
 @mcp.tool()
 def delegate_usage() -> dict:
     """agy backend only. agy's remaining plan quota per pool (Gemini, Gemini 4 Argon, Claude/GPT) for the
@@ -911,7 +956,7 @@ def delegate_usage() -> dict:
         pools = _parse_usage(r.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError) as e:
         return {"error": str(e)}
-    return {"pools": pools, "models": _agy_models()} if pools else {"error": (r.stderr or r.stdout)[-500:]}
+    return {"pools": pools, "models": _agy_models(), **_tier_report()} if pools else {"error": (r.stderr or r.stdout)[-500:]}
 
 
 def _rel(m, p):
@@ -1386,12 +1431,22 @@ def selftest():
                  "npm run test": False, "python3 b.py --only=g07": False, "python3 b.py --only=g": True}, c
     _selftest_subagent()
     _selftest_scoreboard()
-    av = ["gemini-4-argon-medium", "gemini-3.8-flash-medium", "gemini-4.1-flash-medium", "gemini-4.1-flash-high"]
-    assert _resolve_model(None, av) == ("gemini-4.1-flash-medium", None)  # no hydrogen -> newest flash
-    assert _resolve_model("argon", av) == ("gemini-4-argon-medium", None)
-    assert _resolve_model("gemini-3.8-flash-medium", av) == ("gemini-3.8-flash-medium", None)
-    assert _resolve_model("gemini-3.9-flash-high", av)[0] == "gemini-4.1-flash-high"  # dropped slug -> newest
-    assert _resolve_model("carbon", av)[0] is None and _resolve_model("x", [])[0] == "x"
+    av = ["gemini-helium-" + e for e in EFFORTS] + ["gemini-4-hydrogen-" + e for e in EFFORTS] + \
+         ["gemini-4-neon-" + e for e in EFFORTS] + ["gemini-4-carbon-" + e for e in EFFORTS[:3]] + ["claude-opus-5-5-high"]
+    assert _resolve_model("opus", av)[0] == "gemini-helium-high"  # 50 >= Opus 5.5 high 48, cheapest
+    assert _resolve_model("sonnet", av)[0] == "gemini-helium-medium"  # 40 >= Sonnet high 38
+    assert _resolve_model("haiku", av)[0] == "gemini-helium-medium" == _resolve_model(None, av)[0]  # low is 25 < 26
+    assert _resolve_model("neon", av)[0] == "gemini-4-neon-high"  # family -> reference effort
+    assert _resolve_model("gemini-4-neon-high", av) == ("gemini-4-neon-high", None)
+    assert _resolve_model("gemini-3.8-flash-high", av)[0] == "gemini-helium-medium"  # legacy flash -> haiku tier
+    assert _resolve_model("gemini-4-argon-high", av)[0] == "gemini-helium-medium"  # legacy argon -> sonnet tier
+    assert _resolve_model("opus", ["gemini-helium-low", "gemini-4-neon-low"])[0] is None  # nothing scores 48
+    assert _resolve_model("opus", av[:0] + ["gemini-4-neon-high", "gemini-4-carbon-high"])[0] == "gemini-4-neon-high"
+    assert _resolve_model("gemini-4-carbon-xhigh", av)[0] == "gemini-4-carbon-high"  # effort gone -> nearest
+    assert _resolve_model("xenon", av)[0] is None and _resolve_model("x", [])[0] == "x"
+    assert _gem("gemini-helium-high") == ("helium", (0,), "high") and _gem("gemini-pro-orchestrator") is None
+    m = _map()
+    assert all(isinstance(v, int) for f in m["families"].values() for v in f["scores"].values())
     print("selftest ok")
 
 

@@ -14,7 +14,7 @@ Read this before any `delegate_start(backend="agy")`. Model-by-model notes, timi
 
 ## Running a job
 
-`delegate_start(…, backend="agy", model="hydrogen", checks=[…] (required; `[]` only for research no command can check), outputs=[…], handoff=True,
+`delegate_start(…, backend="agy", model="sonnet", checks=[…] (required; `[]` only for research no command can check), outputs=[…], handoff=True,
 lend=[…], mcp=[…], timeout_s=3600, network=False)` launches agy and returns `wait_cmd` and `watch_cmd`.
 - **Hand-off (default):** give the user `watch_cmd` (a live view ending with each check, `clean` and the
   `git diff` command); run `wait_cmd` as a **background** Bash task; it wakes you once with the verdict. The
@@ -48,15 +48,14 @@ before starting.
 
 ## Models and quota
 
-- **Models are read from `agy models` at runtime.** `model` takes a slug or a family name (`"hydrogen"`,
-  `"flash"`, `"argon"`), which resolves to that family's newest version at medium; a slug agy dropped resolves
-  to the newest of its family and effort (`model_note` says so). Default: newest Hydrogen, else newest Flash.
-  `delegate_usage()` returns the current `models` list.
-- Hydrogen (`gemini-4-hydrogen-*`, Gemini 4's executor model, not yet measured here) or Flash
-  (`gemini-3.8-flash-medium` / `-high`) for well-specified packages; Argon (`gemini-4-argon-medium`)
-  for research legwork or a package Flash failed — it used 5–10× the tokens per job and its weekly pool is small.
+- **Models are read from `agy models` at runtime; `server/models.json` holds their index scores.**
+  `model="haiku"|"sonnet"|"opus"` picks the cheapest agy model at least as smart as that Claude tier at high effort
+  (today haiku and sonnet → Helium medium, opus → Helium high; table in `models.md`). A family name (`"neon"`,
+  `"carbon"`) gives its newest at high effort; an exact slug runs as given. A slug agy dropped (Flash, Argon) lands
+  on its tier or the nearest effort, and `model_note` says so. Default: haiku tier. `delegate_usage()` returns each
+  tier's current pick and `unmapped` (families agy lists that the map has no scores for).
 - `delegate_usage()` (free, no model call): % left per pool (Gemini 5-hour and weekly, Argon weekly,
-  Claude/GPT) and hours to each reset. Check it before Argon or a package longer than ~20 min.
+  Claude/GPT) and hours to each reset. Check it before a package longer than ~20 min.
   `delegate_start` returns `quota_low` when a pool the model draws on is under 20%.
 
 ## Intervene when the verdict or status shows
