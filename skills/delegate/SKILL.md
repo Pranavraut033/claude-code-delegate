@@ -12,6 +12,7 @@ our benchmarks and session logs (README, JOURNEY.md), [ext] = `references/orches
 
 ## Invocation
 
+- **A prompt that says "you are the delegate manager"** — go to §8 and nothing else.
 - **`/delegate [task]`** — from here on, decide for every job in this session whether to delegate it, by §0,
   and say in one line why or why not. With a task, start on it.
 - **`/delegate --usage [folder]`** — the same, plus keep `DELEGATE-LOG.md` in `folder` (default: the repo
@@ -107,6 +108,34 @@ commands, stay on task, no code smuggled into files a command runs, report shape
 - Point at exact paths and line ranges so the worker doesn't explore. Give numbers, not adjectives. When a bug
   has cost time, carry a short "rules that cost hours" block in every later brief in that area.
 
+## 2b. Hand the loop to a Sonnet manager (Opus or Fable sessions)
+
+The dispatch loop (start, wait, verdict, fix-up) is many cheap-judgment turns, and every turn re-reads this whole
+context; on Opus that costs twice what it does on Sonnet. The hand-off itself costs a cold start, a plan
+file and a final review, so it only pays off on a long loop. When you are **Opus or Fable**, `start_session` is
+available (the desktop app) **and** the loop will be long (**3+ clusters**, an agy or other long-running job, or
+this session already past ~100k tokens of context, where each of your turns is expensive), plan here and let a
+Sonnet session run the loop. A 1–2 cluster job in a small session: skip this and run §3 yourself.
+1. Write the plan as files, so the manager copies nothing: `.claude/plans/<slug>/spec.json` (top-level `cwd`,
+   `opus_ok`, `lend`; per cluster `brief_file`, `allowed_files`, `model`, `checks`, `commands`, `protect`,
+   `outputs`, and a ready-made `fixup` text for a failed check), one `cN.brief.md` per cluster, and `plan.md` with
+   the order, the re-tag path (cluster → higher tier) and the invariants. The server reads the brief and arguments
+   itself (`delegate_start(spec=…, cluster="c2")`), so a brief cannot drift on its way to the worker. If any
+   cluster is `opus`, settle the Opus question now (§1) and write `opus_ok` into the spec: a new session starts
+   with no answer on file.
+   **The manager enforces, it does not judge, so put the verification in the plan.** Give every cluster a check
+   that fails when the work is wrong (test command, typecheck, lint, an assertion script, even a `grep` for a
+   required line), and end `plan.md` with `## Invariants / Do Not Break`, each written as a command in some
+   cluster's `checks` where it can be. **No check possible?** Still delegate it, mark it `planner review`, and read
+   its diff at review: reading is far cheaper than writing. Do a cluster yourself only when §0 says so (under ~3
+   tool calls). The quality saving comes from sampling the risky parts, not from re-doing the cheap ones.
+2. Start a fresh Sonnet session (`start_session`, model `sonnet`, fresh context) with this brief, filled in:
+   `You are the delegate manager. Invoke the delegate skill and follow §8, Manager mode, only. Plan:
+   <abs path to plan.md>, spec: <abs path to spec.json>. Write your report to <plan dir>/report.md.`
+3. End your turn. When its note arrives, **review** (§8 closes the loop): read the report file; check every
+   `planner review` invariant yourself; read the verdict `sample` for flagged clusters and the full diff for
+   factual, user-facing or security work; then `delegate_rate` each job you read. Clusters the manager parked are yours: re-brief or do them here.
+
 ## 3. Run it
 
 **Subagent worker (default).** `delegate_start` launches nothing: it snapshots the tree, writes `brief.md`, and
@@ -168,3 +197,23 @@ and must run its checks — a Haiku miss on a well-specified mechanical cluster 
 
 Workers commit nothing. Per cluster report what changed (`stat`), what you verified and how, rounds and worker
 used, what is left. Commit only if the user asks and the repo's rules allow.
+
+## 8. Manager mode (you were told you are the delegate manager)
+
+You run a finished plan; you do not change it. Skip §§0–2b; read `plan.md` and `spec.json` named in your brief and execute them.
+- Per cluster, in the plan's order and at most 3 workers at once: `delegate_start(spec=<spec.json>,
+  cluster="<id>")` (never retype a brief or an argument), spawn the returned agent, wait for its notice,
+  `delegate_verdict`, light audit by §4, and at most one fix-up round by §5: `delegate_resume` with the cluster's
+  `fixup` text from the spec followed by the failing check output, and nothing else of your own. Re-tag a failed cluster up a tier **only** where the plan says to.
+- **Stop and park the cluster (do not decide it yourself)** on: BLOCKED for a judgment reason; a second failed
+  check; `protected_changed` or `unattributed` you cannot explain from `edits` and `sibling`; anything visual,
+  factual, user-facing or security-relevant; a gap or contradiction in the brief; `quota_low`; the user pausing you.
+- **A cluster passes only when `all_checks_pass` is `true` and nothing in `Invariants / Do Not Break` that
+  names it is violated.** `null` (no checks ran) is not a pass: park it. A plausible diff is not evidence; do not
+  weigh quality by reading it, only run the plan's checks and read `sample` for the report. Invariants marked
+  `planner review` go in the report for the planner, unjudged.
+- Never edit the plan, a brief, a check or scope; never commit; never discard work you did not start; never rate
+  (the server refuses a non-Opus/Fable rater).
+- Finish with the report at the path in your brief, ≤ 15 lines: per cluster the job id, worker, rounds, `clean`,
+  checks, `stat`, and what is parked and why; then total `orchestrator_calls`. Your last message repeats its first
+  lines. The planning session reviews and rates.

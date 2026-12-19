@@ -547,12 +547,12 @@ mcp = MCPServer("delegate", instructions=(
 
 
 @mcp.tool()
-def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str = "subagent",
+def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | None = None, backend: str = "subagent",
                    model: str | None = None, checks: list[str] | None = None, commands: list[str] | None = None,
                    protect: list[str] | None = None, outputs: list[str] | None = None,
                    lend: list[str] | None = None, timeout_s: int = 3600, network: bool = False,
                    check_timeout_s: int = 600, mcp: list[str] | None = None, handoff: bool = False,
-                   opus_ok: bool | None = None) -> dict:
+                   opus_ok: bool | None = None, spec: str | None = None, cluster: str | None = None) -> dict:
     """Start a worker on a work package (several related tasks), in place in `cwd` (absolute path).
     backend="subagent" (default): a Claude Code subagent does the work. Nothing is launched here: the job is
     snapshotted, the guarded brief is written to a file, and you get `agent` — pass its fields to the Agent tool
@@ -579,10 +579,16 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
     live view that ends with the checks and the verdict) and end your turn; the agy session ends by
     itself after this round (delegate_resume restarts it on the same conversation). `outputs`: files, folders
     or globs the brief's commands write (a renderer's timeline, a log, a mix); they are not flagged as
-    unattributed or out of scope, and agy is told not to edit them with its file tools. `opus_ok`: the user's
+    unattributed or out of scope, and agy is told not to edit them with its file tools. `spec` + `cluster`: start
+    from a plan's spec file instead of passing text (a manager must not retype briefs): JSON
+    {"cwd": …, "opus_ok": …, "clusters": {"c1": {"brief_file": "c1.brief.md" (relative to the spec), "allowed_files":
+    […], "model": …, "checks": […], plus any argument above}}}; a cluster's keys override the top level's, an
+    unknown key (such as `fixup`, the planner's ready-made fix-up text) is ignored. `opus_ok`: the user's
     answer to "may creative clusters use Opus workers this session?" — pass it once, after asking; the server
     remembers it for the session. model="opus" before any answer returns `ask_user` and starts nothing; after
     a no it runs on sonnet."""
+    if spec:  # a plan's spec file: nothing is retyped between the planner and the worker
+        return _start_from_spec(spec, cluster)
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if backend not in ("subagent", "agy"):
         return {"error": f"backend must be 'subagent' or 'agy', not {backend!r}"}
@@ -604,6 +610,8 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
             model, opus_note = "sonnet", "the user declined Opus this session: running on sonnet"
     if backend == "subagent" and model not in ("haiku", "sonnet", "opus"):
         return {"error": f"subagent model must be 'haiku', 'sonnet' or 'opus', not {model!r}"}
+    if not brief.strip():
+        return {"error": "brief is empty"}
     if not os.path.isdir(cwd):
         return {"error": f"cwd {cwd} is not a directory"}
     if not allowed_files:
@@ -656,6 +664,25 @@ def delegate_start(brief: str, cwd: str, allowed_files: list[str], backend: str 
     low = [p for p in pools if p["left_pct"] < LOW_PCT]
     if low:
         out["quota_low"] = low
+    return out
+
+
+START_ARGS = {"brief", "cwd", "allowed_files", "backend", "model", "checks", "commands", "protect", "outputs", "lend",
+              "timeout_s", "network", "check_timeout_s", "mcp", "handoff", "opus_ok"}
+
+
+def _start_from_spec(spec, cluster):
+    """delegate_start's arguments for one cluster of a plan's spec.json; the brief is read from its own file."""
+    sp = Path(spec).expanduser()
+    try:
+        d = json.loads(sp.read_text())
+        a = {**{k: v for k, v in d.items() if k != "clusters"}, **d["clusters"][cluster]}
+        if "brief_file" in a:
+            a["brief"] = (sp.parent / a.pop("brief_file")).read_text()
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
+        return {"error": f"spec {spec} cluster {cluster!r}: {type(e).__name__} {e}"}
+    out = delegate_start(**{k: v for k, v in a.items() if k in START_ARGS})
+    out.update(spec=str(sp), cluster=cluster)
     return out
 
 
@@ -735,7 +762,7 @@ def _verdict(job):
         v["protected_changed"] = [_rel(m, p) for p in hit if _rel(m, p) not in v.get("sibling", {})]
     if m.get("backend") == "subagent":
         v["tokens_by_model"] = st.get("tokens_by_model")
-        v["orchestrator_calls"] = _orchestrator_calls(m)
+        v["orchestrator_calls"], v["orchestrator_model"] = _orchestrator_calls(m)
     checks = _run_checks(m) if st["state"] != "running" else []
     v["checks"] = checks
     v["all_checks_pass"] = all(c["ok"] for c in checks) if checks else None
@@ -752,12 +779,13 @@ def _verdict(job):
 
 def _orchestrator_calls(m):
     """Assistant calls the orchestrating session made since the job was created (the worker's parent
-    transcript, one count per message id): the cost driver, since each call re-reads the whole context."""
+    transcript, one count per message id): the cost driver, since each call re-reads the whole context.
+    Returns (calls, the model most of them ran on): a Sonnet manager and an Opus planner price very differently."""
     p = _transcript(m)
     parent = p.parent.parent.with_suffix(".jsonl") if p else None
     if not parent or not parent.exists():
-        return None
-    since, ids = datetime.fromtimestamp(m["created"], timezone.utc), set()
+        return None, None
+    since, ids, models = datetime.fromtimestamp(m["created"], timezone.utc), set(), {}
     for line in parent.read_text(errors="replace").splitlines():
         try:
             d = json.loads(line)
@@ -765,8 +793,11 @@ def _orchestrator_calls(m):
             continue
         ts = d.get("timestamp")
         if d.get("type") == "assistant" and ts and datetime.fromisoformat(ts.replace("Z", "+00:00")) >= since:
-            ids.add((d.get("message") or {}).get("id"))
-    return len(ids - {None})
+            msg = d.get("message") or {}
+            if msg.get("id") and msg["id"] not in ids and msg.get("model"):
+                models[msg["model"]] = models.get(msg["model"], 0) + 1
+            ids.add(msg.get("id"))
+    return len(ids - {None}), max(models, key=models.get) if models else None
 
 
 @mcp.tool()
@@ -899,8 +930,10 @@ def delegate_scoreboard(min_jobs: int = 1) -> dict:
     """Per-worker-model record from every stored job: jobs, first_round_clean (share of jobs clean on round 1;
     strict, parallel jobs make each other unclean), first_round_pass (round 1 checks passed and no task failed,
     skipped or blocked: the fairer quality signal), avg_rounds, avg_elapsed_s, avg_tokens, avg_rating and rated (Opus/Fable ratings). Under 5 jobs a row is
-    noise: `thin` says so. Written to scoreboard.json beside the jobs. Use it when tiering (SKILL.md §1)."""
-    by = {}
+    noise: `thin` says so. `orchestrators`: jobs and average orchestrator calls per job by the model that
+    orchestrated them (does a Sonnet manager really need fewer or cheaper calls than an Opus session?).
+    Written to scoreboard.json beside the jobs. Use it when tiering (SKILL.md §1)."""
+    by, orch = {}, {}
     for mp in JOBS.glob("*/meta.json"):
         try:
             m = json.loads(mp.read_text())
@@ -912,6 +945,10 @@ def delegate_scoreboard(min_jobs: int = 1) -> dict:
             continue
         b = by.setdefault((m.get("backend") or "agy", m.get("model")), {"jobs": 0, "clean1": 0, "pass1": 0, "rounds": 0,
                                                                          "secs": [], "toks": [], "rates": []})
+        o = orch.setdefault(vs[0].get("orchestrator_model") or "unknown", {"jobs": 0, "calls": []})
+        o["jobs"] += 1
+        if isinstance(vs[0].get("orchestrator_calls"), int):
+            o["calls"].append(vs[0]["orchestrator_calls"])
         b["jobs"] += 1
         b["clean1"] += bool(vs[0].get("clean"))
         b["pass1"] += vs[0].get("all_checks_pass") is not False and not vs[0].get("not_done")
@@ -927,7 +964,9 @@ def delegate_scoreboard(min_jobs: int = 1) -> dict:
              "avg_tokens": avg(b["toks"]), "avg_rating": avg(b["rates"], 2), "rated": len(b["rates"]),
              "thin": b["jobs"] < 5} for k, b in by.items() if b["jobs"] >= min_jobs]
     rows.sort(key=lambda r: -r["jobs"])
-    out = {"models": rows, "updated": time.time()}
+    out = {"models": rows, "updated": time.time(),
+           "orchestrators": [{"model": k, "jobs": o["jobs"], "avg_calls_per_job": avg(o["calls"], 1)}
+                             for k, o in sorted(orch.items(), key=lambda x: -x[1]["jobs"])]}
     if JOBS.exists():
         (JOBS.parent / "scoreboard.json").write_text(json.dumps(out, indent=1))
     return out
@@ -1469,6 +1508,7 @@ def _selftest_scoreboard():
             h = next(x for x in delegate_scoreboard()["models"] if x["model"] == "haiku")
             assert h["jobs"] == 2 and h["first_round_clean"] == 0.5 and h["first_round_pass"] == 1 and h["avg_rounds"] == 1.5 and h["thin"], h
             assert json.loads((Path(d) / "scoreboard.json").read_text())["models"]
+            assert delegate_scoreboard()["orchestrators"][0]["jobs"] == 3
         finally:
             JOBS = saved
 
@@ -1518,7 +1558,7 @@ def _selftest_subagent():
                      A("m3", [T("t4", "SubagentHandback", {"message": "1. done — check: pass — ok\nFiles: a.py"})], 6)]
             (sess / "subagents" / "agent-x1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
             sess.with_suffix(".jsonl").write_text("".join(json.dumps(
-                {"type": "assistant", "timestamp": ts(k), "message": {"id": f"o{k // 2}"}}) + "\n" for k in range(1, 7)))
+                {"type": "assistant", "timestamp": ts(k), "message": {"id": f"o{k // 2}", "model": "claude-sonnet-5-5"}}) + "\n" for k in range(1, 7)))
             (repo / "a.py").write_text("new\n")
             edits, cmds, steps, den, res = _parse(_load(job))
             assert edits == [str(repo / "a.py")] and cmds == [cd + "python3 a.py"], (edits, cmds)
@@ -1527,6 +1567,7 @@ def _selftest_subagent():
             v = delegate_verdict(job)
             assert v["state"] == "done" and v["report"].startswith("1. done") and v["all_checks_pass"], v
             assert v["unattributed"] == [] and v["protected_changed"] == [] and v["orchestrator_calls"] == 4, v
+            assert v["orchestrator_model"] == "claude-sonnet-5-5", v
             assert v["clean"] is False and v["denied"], v  # a denial is worth a look even when the checks pass
             assert v["not_done"] == [], v
             (repo / "test_a.py").write_text("assert 1\n")
@@ -1537,6 +1578,14 @@ def _selftest_subagent():
             assert v["protected_changed"] == [] and v["sibling"] == {"test_a.py": "sib"}, v
             shutil.rmtree(JOBS / "sib")
             assert "checks" in delegate_start("x", str(repo), ["a.py"], backend="agy", lend=[])["error"]
+            sd = Path(d) / "plan"; sd.mkdir()
+            (sd / "c1.brief.md").write_text("Change old to new in a.py.\n")
+            (sd / "spec.json").write_text(json.dumps({"cwd": str(repo), "lend": [], "clusters": {
+                "c1": {"brief_file": "c1.brief.md", "allowed_files": ["a.py"], "checks": ["true"], "fixup": "x"}}}))
+            o = delegate_start(spec=str(sd / "spec.json"), cluster="c1")
+            assert o["cluster"] == "c1" and "Change old to new in a.py." in (JOBS / o["job"] / "brief.md").read_text(), o
+            assert "error" in delegate_start(spec=str(sd / "spec.json"), cluster="nope")
+            assert "error" in delegate_start(spec=str(sd / "none.json"), cluster="c1")
             OPUS_OK.clear()
             assert "ask_user" in delegate_start("x", str(repo), ["a.py"], model="opus", lend=[])
             o = delegate_start("x", str(repo), ["a.py"], model="opus", lend=[], opus_ok=False)
