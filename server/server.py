@@ -592,24 +592,34 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     cwd = os.path.realpath(os.path.expanduser(cwd))
     if backend not in ("subagent", "agy"):
         return {"error": f"backend must be 'subagent' or 'agy', not {backend!r}"}
+    cfg = _map()
+    subs = cfg.get("subagent_models") or ["haiku", "sonnet", "opus"]
+    if not model:  # a silent default hid the choice: 'haiku' ran every job that named none
+        if backend == "agy":
+            tr = _tier_report()
+            return {"error": "model is required. Tiers now resolve to " + str(tr["tiers"]) + "; or name a family or "
+                    f"slug from `agy models`: {_agy_models()}" + (f". No scores yet (never picked by tier): "
+                    f"{tr['unmapped']}" if tr["unmapped"] else "") + ". Decide per cluster, never default."}
+        return {"error": f"model is required: one of {subs}, cheapest first. Decide per cluster (SKILL.md §1), "
+                         "never default."}
     note = None
     if backend == "agy":
         model, note = _resolve_model(model, _agy_models())
         if not model:
             return {"error": note}
-    model = model or "haiku"
     if opus_ok is not None:
         OPUS_OK["ok"] = opus_ok
     opus_note = None
-    if backend == "subagent" and model == "opus":
+    if backend == "subagent" and model in (cfg.get("premium") or ["opus"]):
         if "ok" not in OPUS_OK:
-            return {"ask_user": "Use Opus workers for creative clusters this session? (Yes / No, use Sonnet)",
+            return {"ask_user": f"Use {model.title()} workers for creative clusters this session? (Yes / No, use Sonnet)",
                     "then": "ask once with AskUserQuestion, then call delegate_start again with opus_ok=true|false; "
                             "the answer holds for every later job this session"}
         if not OPUS_OK["ok"]:
-            model, opus_note = "sonnet", "the user declined Opus this session: running on sonnet"
-    if backend == "subagent" and model not in ("haiku", "sonnet", "opus"):
-        return {"error": f"subagent model must be 'haiku', 'sonnet' or 'opus', not {model!r}"}
+            opus_note = f"the user declined {model} this session: running on sonnet"
+            model = "sonnet"
+    if backend == "subagent" and model not in subs:
+        return {"error": f"subagent model must be one of {subs}, not {model!r}"}
     if not brief.strip():
         return {"error": "brief is empty"}
     if not os.path.isdir(cwd):
@@ -1528,7 +1538,7 @@ def _selftest_subagent():
         (repo / "a.py").write_text("old\n")
         (repo / "test_a.py").write_text("assert True\n")
         try:
-            out = delegate_start("Change old to new in a.py.", str(repo), ["a.py"], checks=["true"],
+            out = delegate_start("Change old to new in a.py.", str(repo), ["a.py"], checks=["true"], model="haiku",
                                  commands=["python3 a.py"], protect=["test_a.py"], lend=[])
             job = out["job"]
             assert out["agent"]["subagent_type"] == "delegate:worker" and out["agent"]["model"] == "haiku", out
@@ -1577,13 +1587,14 @@ def _selftest_subagent():
             v = delegate_verdict(job)  # a parallel job owns test_a.py: sibling, not protected_changed
             assert v["protected_changed"] == [] and v["sibling"] == {"test_a.py": "sib"}, v
             shutil.rmtree(JOBS / "sib")
-            assert "checks" in delegate_start("x", str(repo), ["a.py"], backend="agy", lend=[])["error"]
+            assert "checks" in delegate_start("x", str(repo), ["a.py"], backend="agy", model="haiku", lend=[])["error"]
             sd = Path(d) / "plan"; sd.mkdir()
             (sd / "c1.brief.md").write_text("Change old to new in a.py.\n")
             (sd / "spec.json").write_text(json.dumps({"cwd": str(repo), "lend": [], "clusters": {
-                "c1": {"brief_file": "c1.brief.md", "allowed_files": ["a.py"], "checks": ["true"], "fixup": "x"}}}))
+                "c1": {"brief_file": "c1.brief.md", "allowed_files": ["a.py"], "checks": ["true"], "model": "haiku", "fixup": "x"}}}))
             o = delegate_start(spec=str(sd / "spec.json"), cluster="c1")
             assert o["cluster"] == "c1" and "Change old to new in a.py." in (JOBS / o["job"] / "brief.md").read_text(), o
+            assert "model is required" in delegate_start("x", str(repo), ["a.py"], lend=[])["error"]
             assert "error" in delegate_start(spec=str(sd / "spec.json"), cluster="nope")
             assert "error" in delegate_start(spec=str(sd / "none.json"), cluster="c1")
             OPUS_OK.clear()

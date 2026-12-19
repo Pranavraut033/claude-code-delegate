@@ -79,7 +79,7 @@ planning. Explore unfamiliar code with an Explore subagent, not by reading it al
 
 ## 2. Write the brief and the checks
 
-`delegate_start(brief, cwd, allowed_files, backend="subagent"|"agy", model="haiku"|"sonnet"|"opus", opus_ok=…, checks=[…],
+`delegate_start(brief, cwd, allowed_files, backend="subagent"|"agy", model=<tier from `server/models.json` `subagent_models`: haiku|sonnet|opus|fable> (required: the server errors without it and lists the current tiers), opus_ok=…, checks=[…],
 commands=[…], protect=[…], outputs=[…], lend=[…])`. The server wraps the brief in the guard (scope, exact
 commands, stay on task, no code smuggled into files a command runs, report shape) — don't repeat those.
 

@@ -3,15 +3,108 @@
   "source": "Artificial Analysis Intelligence Index per effort, read from the comparison tables on artificialanalysis.ai/models/<model> on 2026-12-19. Prices are USD per M tokens, from the same pages. task_usd is AA's cost per index task at the effort shown.",
   "reference_effort": "high",
   "families": {
-    "helium":   {"out_per_M": 7.5, "in_per_M": 1.5, "scores": {"low": 25, "medium": 40, "high": 50, "xhigh": 55}, "task_usd": {"xhigh": 3.80}},
-    "hydrogen": {"out_per_M": 7.5, "in_per_M": 1.5, "scores": {"low": 22, "medium": 36, "high": 47, "xhigh": 50}, "task_usd": {"xhigh": 3.61}},
-    "neon":     {"out_per_M": 15,  "in_per_M": 3,   "scores": {"low": 39, "medium": 51, "high": 57, "xhigh": 59}, "task_usd": {"xhigh": 7.52}},
-    "carbon":   {"out_per_M": 20,  "in_per_M": 4,   "scores": {"low": 50, "medium": 53, "high": 55},             "task_usd": {"high": 8.80}}
+    "helium": {
+      "out_per_M": 7.5,
+      "in_per_M": 1.5,
+      "scores": {
+        "low": 25,
+        "medium": 40,
+        "high": 50,
+        "xhigh": 55
+      },
+      "task_usd": {
+        "xhigh": 3.8
+      }
+    },
+    "hydrogen": {
+      "out_per_M": 7.5,
+      "in_per_M": 1.5,
+      "scores": {
+        "low": 22,
+        "medium": 36,
+        "high": 47,
+        "xhigh": 50
+      },
+      "task_usd": {
+        "xhigh": 3.61
+      }
+    },
+    "neon": {
+      "out_per_M": 15,
+      "in_per_M": 3,
+      "scores": {
+        "low": 39,
+        "medium": 51,
+        "high": 57,
+        "xhigh": 59
+      },
+      "task_usd": {
+        "xhigh": 7.52
+      }
+    },
+    "carbon": {
+      "out_per_M": 20,
+      "in_per_M": 4,
+      "scores": {
+        "low": 50,
+        "medium": 53,
+        "high": 55
+      },
+      "task_usd": {
+        "high": 8.8
+      }
+    }
   },
   "claude": {
-    "haiku":  {"scores": {"low": 17, "medium": 22, "high": 26, "xhigh": 31, "max": 34}, "task_usd": {"max": 2.28}},
-    "sonnet": {"scores": {"low": 23, "medium": 28, "high": 38, "xhigh": 46, "max": 52}, "task_usd": {"max": 12.25}},
-    "opus":   {"scores": {"low": 32, "medium": 45, "high": 48, "xhigh": 54, "max": 55}, "task_usd": {"max": 12.22}}
+    "haiku": {
+      "scores": {
+        "low": 17,
+        "medium": 22,
+        "high": 26,
+        "xhigh": 31,
+        "max": 34
+      },
+      "task_usd": {
+        "max": 2.28
+      }
+    },
+    "sonnet": {
+      "scores": {
+        "low": 23,
+        "medium": 28,
+        "high": 38,
+        "xhigh": 46,
+        "max": 52
+      },
+      "task_usd": {
+        "max": 12.25
+      }
+    },
+    "opus": {
+      "scores": {
+        "low": 32,
+        "medium": 45,
+        "high": 48,
+        "xhigh": 54,
+        "max": 55
+      },
+      "task_usd": {
+        "max": 12.22
+      }
+    }
   },
-  "legacy": {"flash": "haiku", "argon": "sonnet"}
+  "legacy": {
+    "flash": "haiku",
+    "argon": "sonnet"
+  },
+  "subagent_models": [
+    "haiku",
+    "sonnet",
+    "opus",
+    "fable"
+  ],
+  "premium": [
+    "opus",
+    "fable"
+  ]
 }
