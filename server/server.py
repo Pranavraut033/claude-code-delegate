@@ -473,6 +473,23 @@ def _parse_subagent(m):
     return edits, commands, steps, denied, result
 
 
+def _agy_total(result):
+    """agy's total_tokens is input + output without cache reads; Claude's totals count them, so add them here."""
+    u = result.get("usage") or {}
+    return (u.get("total_tokens") or 0) + (u.get("cache_read_tokens") or 0)
+
+
+def _agy_tokens(m, upto):
+    """Tokens of an agy job through round `upto`, read from its event logs: verdicts stored before 0.15.1 lack cache reads."""
+    tokens = {}
+    for r in m["rounds"]:
+        if r["n"] <= upto:
+            for e in _events(m, r["n"]):
+                if e.get("event") == "result":
+                    tokens[r.get("seg", r["n"])] = _agy_total(e["result"])
+    return sum(tokens.values())
+
+
 def _parse(m):
     """Fold every round's events into what agy did."""
     if m.get("backend") == "subagent":
@@ -501,7 +518,7 @@ def _parse(m):
                         last_cmd = target
             if e.get("event") == "result":
                 result = e["result"]
-                tokens[seg] = ((result.get("usage") or {}).get("total_tokens") or 0)  # cumulative per session
+                tokens[seg] = _agy_total(result)  # cumulative per session
                 das = result.get("denied_actions") or []
                 new, seen[seg] = das[seen.get(seg, 0):], len(das)  # a session repeats earlier denials
                 for d in new:
@@ -839,9 +856,9 @@ def _parse_usage(text):
     for line in text.splitlines():
         f = line.split("\t")
         if len(f) == 4 and f[2].endswith("%"):
-            reset = datetime.fromisoformat(f[3].replace("Z", "+00:00"))
+            reset = datetime.fromisoformat(f[3].replace("Z", "+00:00")) if f[3].strip() else None  # blank: pool untouched
             pools.append({"pool": f[0], "window": f[1], "left_pct": int(f[2][:-1]),
-                          "resets_in_h": round((reset - datetime.now(timezone.utc)).total_seconds() / 3600, 1)})
+                          "resets_in_h": round((reset - datetime.now(timezone.utc)).total_seconds() / 3600, 1) if reset else None})
     return pools
 
 
@@ -975,7 +992,9 @@ def delegate_scoreboard(min_jobs: int = 1) -> dict:
         b["pass1"] += vs[0].get("all_checks_pass") is not False and not vs[0].get("not_done")
         b["rounds"] += len(vs)
         b["secs"] += [v["elapsed_s"] for v in vs if isinstance(v.get("elapsed_s"), (int, float))]
-        b["toks"] += [v["tokens"] for v in vs if isinstance(v.get("tokens"), (int, float))]
+        agy = (m.get("backend") or "agy") == "agy"
+        b["toks"] += [(agy and _agy_tokens(m, v.get("round") or i)) or v["tokens"] for i, v in enumerate(vs, 1)
+                      if isinstance(v.get("tokens"), (int, float))]
         if m.get("rating"):
             b["rates"].append(m["rating"]["score"])
     avg = lambda xs, nd=0: round(sum(xs) / len(xs), nd) if xs else None
@@ -1376,6 +1395,7 @@ def selftest():
         assert _state(m_cmd, {"status": "SUCCESS"}) == "done"
     u = _parse_usage("Gemini Models\tWeekly Limit Remaining\t59%\t2999-01-01T00:00:00Z\njunk\n")
     assert len(u) == 1 and u[0]["left_pct"] == 59 and u[0]["resets_in_h"] > 0, u
+    assert _parse_usage("Claude and GPT models\tWeekly Limit Remaining\t100%\t\n")[0]["resets_in_h"] is None  # untouched pool
     # one session, two rounds: round 2 repeats round 1's denial (cumulative) and has no result yet
     JOBS = Path(tempfile.mkdtemp()) / "jobs"
     m2 = {"id": "t_ses", "cwd": str(repo), "top": str(repo), "base": None, "allowed": [], "model": "x",
@@ -1386,7 +1406,7 @@ def selftest():
     cmd = {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "tool_name": "run_command",
            "tool_info": {"parameters": {"CommandLine": "sleep 1"}}}}
     res = {"event": "result", "result": {"status": "SUCCESS", "response": "",
-           "denied_actions": [{"action": "command"}], "usage": {"total_tokens": 10}}}
+           "denied_actions": [{"action": "command"}], "usage": {"total_tokens": 10, "cache_read_tokens": 7}}}
     (JOBS / "t_ses/r1.jsonl").write_text(json.dumps(cmd) + "\n" + json.dumps(res) + "\n")
     (JOBS / "t_ses/r2.jsonl").write_text("")
     _, cmds, _, den, result = _parse(m2)
@@ -1394,7 +1414,7 @@ def selftest():
     assert len(den) == 1 and den[0]["command"] == "sleep 1" and cmds == [], (den, cmds)
     (JOBS / "t_ses/r2.jsonl").write_text(json.dumps(res) + "\n")  # same cumulative denial again
     _, _, _, den, result = _parse(m2)
-    assert len(den) == 1 and result["_tokens"] == 10 and not result["_denied_now"], (den, result)
+    assert len(den) == 1 and result["_tokens"] == 17 and not result["_denied_now"], (den, result)
     # agy 1.4.3 names: write_file with a Path parameter counts as an edit
     mw = {"id": "t_w", "cwd": "/x", "top": None, "base": None, "allowed": [], "model": "x", "timeout_s": 1,
           "brief": "", "pid": -1, "seg": 1, "rounds": [{"n": 1, "started": 0, "seg": 1}]}
