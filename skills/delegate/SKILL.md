@@ -50,7 +50,8 @@ took 13–34 calls per job [ours].
 Plan on the strongest model available; if this session runs on a weaker one and the job is large, say so before
 planning. Explore unfamiliar code with an Explore subagent, not by reading it all here.
 - **Cluster = tasks that share files or one repeated pattern** ("add soft-delete to five models" is one cluster).
-  One worker per cluster. Split only when write sets are disjoint, a dependency forces an order, or the size
+  One worker per cluster. Clusters that write to the same folder get file globs, not the folder, or each one's
+  files come back `unattributed` in the other's verdict [ours]. Split only when write sets are disjoint, a dependency forces an order, or the size
   would push a worker past ~100k context.
 - **One owner cluster** for migrations, lockfiles, dependency manifests and generated clients; no other cluster
   touches them.
@@ -108,7 +109,11 @@ commands, stay on task, no code smuggled into files a command runs, report shape
 - Point at exact paths and line ranges so the worker doesn't explore. Give numbers, not adjectives. When a bug
   has cost time, carry a short "rules that cost hours" block in every later brief in that area.
 
-## 2b. Hand the loop to a Sonnet manager (Opus or Fable sessions)
+## 2b. Hand the loop to a Sonnet manager (Opus or Fable sessions, agy or long jobs)
+
+**Claude-only clusters don't need this:** run them from one Workflow script (§3), which takes about 3 turns of yours
+however many clusters there are. Use a manager only for a loop a script can't run: agy jobs (a script can't wait on
+them), many dependent rounds, or no `Workflow` tool in this session.
 
 The dispatch loop (start, wait, verdict, fix-up) is many cheap-judgment turns, and every turn re-reads this whole
 context; on Opus that costs twice what it does on Sonnet. The hand-off itself costs a cold start, a plan
@@ -143,6 +148,22 @@ returns `agent`. Pass those fields straight to the Agent tool:
 `Agent(subagent_type="delegate:worker", model=…, description=…, prompt=…, run_in_background=true)` — never a
 fork (a fork inherits this whole context [ext]). The user watches the worker in the app. End your turn or do
 other work; when its completion notice arrives, call `delegate_verdict(job)`.
+
+**Two or more Claude clusters: one Workflow script** (when the `Workflow` tool is available; this section is the
+instruction to use it, with or without ultracode). `delegate_start` every cluster in one message, then pass the
+returned `agent` fields as `args`, unchanged:
+```js
+export const meta = { name: 'delegate-clusters', description: 'Run delegate workers on their briefs' }
+return await parallel(args.map(a => () => agent(a.prompt, { label: a.description, model: a.model, agentType: 'delegate:worker' })))
+```
+On its one notice, `delegate_verdict` every job in one message. Always:
+- **pass `model` and `agentType`.** Without `model` a script's agents inherit this session's model: the same job cost
+  16× as much on Opus (verifier included), with no better result. Without `agentType` they load the full default prompt: 2× [ours,
+  benchmark 6]. This holds under ultracode too: extra agents may review or research, but workers stay tiered;
+- **take the verdict.** A script returns what its workers claim; only the verdict checks it;
+- no `isolation: 'worktree'` (brief and verdict point at the main checkout), and only clusters with disjoint write
+  sets in one script; a dependent cluster goes in the next script;
+- fix-up: start a new job with the failing output in its brief (messaging a script's worker again is untested).
 
 **agy worker.** `backend="agy"` launches the Antigravity CLI and returns `wait_cmd`/`watch_cmd`; permissions,
 quota, models and the hand-off loop are in `references/agy.md`.

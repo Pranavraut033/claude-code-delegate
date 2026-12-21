@@ -18,7 +18,7 @@ object through a throwaway index (HEAD, branch and the real index are never touc
 delegate_diff shows exactly what changed and delegate_discard can put the worker's files back.
 Job state lives on disk under $DELEGATE_HOME/jobs, so jobs outlive a server restart.
 """
-import fnmatch, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+import fnmatch, hashlib, itertools, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -365,18 +365,29 @@ CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 SUB_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 
+def _is_prompt(line, tag):
+    if tag not in line:
+        return False
+    try:
+        d = json.loads(line)
+    except json.JSONDecodeError:  # half-written last line
+        return False
+    return d.get("type") == "user" and tag in json.dumps((d.get("message") or {}).get("content"))
+
+
 def _transcript(m):
-    """The worker subagent's transcript: <project>/<session>/subagents/agent-<id>.jsonl whose first line (the
-    prompt delegate_start handed out) names this job. Found once, then cached in the job's meta."""
+    """The worker subagent's transcript: <project>/<session>/subagents/agent-<id>.jsonl with the prompt
+    delegate_start handed out among its first lines (attachments and, for a Workflow script's agent,
+    a relayed user request can precede it). Found once, then cached in the job's meta."""
     if m.get("transcript") and Path(m["transcript"]).exists():
         return Path(m["transcript"])
     tag = f"Job {m['id']}."
-    cands = [(p.stat().st_mtime, p) for p in CLAUDE_PROJECTS.glob("*/*/subagents/agent-*.jsonl")]
+    cands = [(p.stat().st_mtime, p) for p in CLAUDE_PROJECTS.glob("*/*/subagents/**/agent-*.jsonl")]  # ** : subagents/workflows/<run>/
     for mt, p in sorted(cands, reverse=True):
         if mt < m["created"]:
             break
         with open(p, errors="replace") as f:
-            if tag in f.readline():
+            if any(_is_prompt(ln, tag) for ln in itertools.islice(f, 40)):
                 m["transcript"] = str(p)
                 _save(m)
                 return p
@@ -404,7 +415,7 @@ def _parse_subagent(m):
         except json.JSONDecodeError:
             continue
         msg, ts = d.get("message") or {}, d.get("timestamp")
-        if ts:
+        if ts and (first_ts or _is_prompt(line, f"Job {m['id']}.")):  # lines ahead of the prompt can be minutes older
             first_ts, last_ts = first_ts or ts, ts
         content = msg.get("content") if isinstance(msg.get("content"), list) else []
         if d.get("type") == "assistant":
@@ -792,7 +803,7 @@ def _orchestrator_calls(m):
     transcript, one count per message id): the cost driver, since each call re-reads the whole context.
     Returns (calls, the model most of them ran on): a Sonnet manager and an Opus planner price very differently."""
     p = _transcript(m)
-    parent = p.parent.parent.with_suffix(".jsonl") if p else None
+    parent = next((q.parent.with_suffix(".jsonl") for q in p.parents if q.name == "subagents"), None) if p else None
     if not parent or not parent.exists():
         return None, None
     since, ids, models = datetime.fromtimestamp(m["created"], timezone.utc), set(), {}
@@ -1551,7 +1562,7 @@ def _selftest_subagent():
             assert delegate_status(job)["state"] == "running"  # not spawned yet
             # the worker's transcript, shaped as Claude Code writes it (usage repeated per content block)
             sess = CLAUDE_PROJECTS / "p" / "s1"
-            (sess / "subagents").mkdir(parents=True)
+            (sess / "subagents/workflows/wf_1").mkdir(parents=True)  # where a Workflow script's agents write
             now = datetime.now(timezone.utc).replace(microsecond=0)
             ts = lambda k: (now + timedelta(seconds=k)).isoformat()
             u = {"input_tokens": 2, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 0, "output_tokens": 8}
@@ -1560,17 +1571,20 @@ def _selftest_subagent():
             R = lambda tid, text, k, err=False: {"type": "user", "timestamp": ts(k), "message": {"content": [
                 {"type": "tool_result", "tool_use_id": tid, "content": text, "is_error": err}]}}
             T = lambda tid, name, inp: {"type": "tool_use", "id": tid, "name": name, "input": inp}
-            lines = [{"type": "user", "timestamp": ts(1), "message": {"content": out["agent"]["prompt"]}},
+            lines = [{"type": "attachment", "timestamp": ts(-500), "attachment": {"type": "queued_command"}},  # may precede the prompt
+                     {"type": "user", "timestamp": ts(-400), "message": {"content": "[Workflow harness] the user's request"}},
+                     {"type": "user", "timestamp": ts(1), "message": {"content": out["agent"]["prompt"]}},
                      A("m1", [T("t1", "Edit", {"file_path": str(repo / "a.py")})], 2), R("t1", "ok", 3),
                      A("m2", [T("t2", "Bash", {"command": "rm -rf x"})], 4),
                      A("m2", [T("t3", "Bash", {"command": cd + "python3 a.py"})], 4),  # same message, 2nd block
                      R("t2", "Permission to use Bash with command rm -rf x has been denied.", 5, True), R("t3", "", 5),
                      A("m3", [T("t4", "SubagentHandback", {"message": "1. done — check: pass — ok\nFiles: a.py"})], 6)]
-            (sess / "subagents" / "agent-x1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+            (sess / "subagents/workflows/wf_1/agent-x1.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
             sess.with_suffix(".jsonl").write_text("".join(json.dumps(
                 {"type": "assistant", "timestamp": ts(k), "message": {"id": f"o{k // 2}", "model": "claude-sonnet-5-5"}}) + "\n" for k in range(1, 7)))
             (repo / "a.py").write_text("new\n")
             edits, cmds, steps, den, res = _parse(_load(job))
+            assert res["duration_seconds"] == 5, res
             assert edits == [str(repo / "a.py")] and cmds == [cd + "python3 a.py"], (edits, cmds)
             assert len(den) == 1 and den[0]["command"] == "rm -rf x", den
             assert res["_tokens"] == 3 * 110 and res["_by_model"] == {"claude-haiku-5-5": 330}, res

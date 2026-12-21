@@ -1,0 +1,21 @@
+D 1547b4a088f1ae25 claude-haiku-5-5 calls/in/cw/cr/out [5, 10, 24654, 69927, 5261] tools 33 26s
+D 1c25a0b050dac62e claude-haiku-5-5 calls/in/cw/cr/out [5, 10, 25173, 70466, 5777] tools 33 26s
+D 91a0c5ea73f5d791 claude-haiku-5-5 calls/in/cw/cr/out [7, 14, 25447, 116778, 5234] tools 12 30s
+D 997ac3a84d0e814d claude-sonnet-5-6 calls/in/cw/cr/out [6, 12, 25477, 87994, 2228] tools 16 31s
+== D {'claude-haiku-5-5': [17, 34, 75274, 257171, 16272], 'claude-sonnet-5-6': [6, 12, 25477, 87994, 2228]} wall 31s
+W 2236c3e4c11e38c4 claude-sonnet-5-6 calls/in/cw/cr/out [4, 8, 73106, 199183, 1067] tools 4 33s
+W bd09c32c55e0b7f6 claude-haiku-5-5 calls/in/cw/cr/out [5, 10, 42999, 295659, 1913] tools 5 36s
+W cf29e8fa0f3f4b6a claude-haiku-5-5 calls/in/cw/cr/out [6, 12, 75875, 346397, 4167] tools 6 44s
+W d85048ad92b5023e claude-haiku-5-5 calls/in/cw/cr/out [5, 10, 43579, 296531, 2089] tools 5 36s
+== W {'claude-sonnet-5-6': [4, 8, 73106, 199183, 1067], 'claude-haiku-5-5': [16, 32, 162453, 938587, 8169]} wall 44s
+U 0ef460724bf47196 claude-opus-5-6 calls/in/cw/cr/out [3, 6, 86444, 143329, 1881] tools 5 47s
+U 10ea2acedb6e6e9b claude-opus-5-6 calls/in/cw/cr/out [4, 8, 42869, 226519, 1447] tools 4 29s
+U 657b3cc8826c1dbd claude-opus-5-6 calls/in/cw/cr/out [4, 8, 74005, 199989, 1793] tools 4 30s
+U 8ac5de2c0cf3045c claude-opus-5-6 calls/in/cw/cr/out [4, 8, 42011, 224951, 1501] tools 4 29s
+U d2efb63210949d8b claude-opus-5-6 calls/in/cw/cr/out [4, 8, 47488, 231008, 1009] tools 5 26s
+== U {'claude-opus-5-6': [19, 38, 292817, 1025796, 7631]} wall 47s
+H 4d2841e3d524edb9 claude-haiku-5-5 calls/in/cw/cr/out [5, 10, 20602, 75506, 5285] tools 33 125s
+H 6b7601e7f479a4fb claude-sonnet-5-6 calls/in/cw/cr/out [7, 16, 23436, 140241, 2281] tools 16 155s
+H aa38bef01ce9d232 claude-haiku-5-5 calls/in/cw/cr/out [5, 10, 21284, 75574, 5907] tools 33 126s
+H d6ce0a47a5c7775c claude-haiku-5-5 calls/in/cw/cr/out [7, 14, 23169, 123213, 5872] tools 11 128s
+== H {'claude-haiku-5-5': [17, 34, 65055, 274293, 17064], 'claude-sonnet-5-6': [7, 16, 23436, 140241, 2281]} wall 155s
