@@ -981,7 +981,8 @@ def _verdict(job):
     checks = _run_checks(m) if st["state"] != "running" else []
     v["checks"] = checks
     v["all_checks_pass"] = all(c["ok"] for c in checks) if checks else None
-    finished = st["state"] == "done" or bool(st.get("worker_error") and st.get("report"))
+    # agy only: a CLI worker's "report" can be an interim message or a printed error, so its failure stands
+    finished = st["state"] == "done" or bool(not _is_cli(m) and st.get("worker_error") and st.get("report"))
     # the worker's own report: passing checks don't cover a task it failed, skipped or was blocked on
     v["not_done"] = [ln.strip()[:120] for ln in (v.get("report") or "").splitlines()
                      if re.match(r"\s*\d+\.\s*(failed|skipped|blocked)\b", ln, re.I)]
@@ -1804,6 +1805,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":'$(( $# * 10 ))',"outpu
             "fake": {"start": [str(fake), "{options}"], "resume": [str(fake), "{session}", "{options}"],
                      "options": [["-m", "{model}"]], "format": "codex", "tiers": {"haiku": "cheap"}},
             "plain": {"start": ["bash", "-c", "echo new2 > a.py; echo 1. done"]},
+            "dies": {"start": ["bash", "-c", "echo not signed in; exit 1"]},
             "gone": {"start": ["no-such-cli-xyz"]}}))
         def go(brief="Do it.", **k):
             return delegate_start(brief, str(repo), ["a.py"], **{"backend": "fake", "model": "haiku", "checks": ["true"], "lend": [], **k})
@@ -1830,6 +1832,8 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":'$(( $# * 10 ))',"outpu
             assert v["clean"] and "denied" not in v, v  # round 2 got past it
             v = finish(go("CRASH", model="default")["job"])
             assert v["state"] == "failed" and "code 3" in v["worker_error"] and v["stderr"] == "boom" and not v["clean"], v
+            v = finish(go(backend="dies", model="default")["job"])
+            assert v["state"] == "failed" and v["report"] and v["all_checks_pass"] and not v["clean"], v
             j = go("HANG")
             assert delegate_status(j["job"])["state"] == "running" and "still running" in delegate_resume(j["job"], "x")["error"]
             assert delegate_cancel(j["job"])["state"] == "cancelled"
