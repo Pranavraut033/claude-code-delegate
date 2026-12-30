@@ -39,7 +39,7 @@ built-in ones. It is read on every start, no restart needed. It is never read fr
 }
 ```
 
-(The aider entry shows the shape; it has not been run.) Keys: `start`, `resume`, `options`, `network`, `allow`,
+(The aider entry shows the shape; it has not been run.) Keys: `start`, `resume`, `options`, `network`, `bare`, `allow`,
 `format`, `stall_s`, `tiers`, documented at the top of `server/workers.py`. `format` is `codex`, `claude`,
 `opencode` or `text` (default). A `text` worker's output does not say which files it edited, so its verdict has no
 `unattributed` check and `delegate_discard` needs `files=[…]`; scope, protected files and checks still work.

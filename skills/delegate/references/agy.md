@@ -1,7 +1,6 @@
 # agy backend (Antigravity CLI, Gemini) — what differs from a subagent worker
 
-Read this before any `delegate_start(backend="agy")`. Model-by-model notes, timings and the changelog are in
-`models.md`.
+Read this before any `delegate_start(backend="agy")`. Model-by-model notes and timings are in `models.md`.
 
 ## When agy, not a Claude subagent
 
@@ -22,9 +21,10 @@ lend=[…], mcp=[…], timeout_s=3600, network=False)` launches agy and returns 
 - Without `handoff` the session stays live: `delegate_resume(job, message)` sends the next package or a fix-up
   in ~2–3 s with the context kept; `delegate_close(job)` when done. Dependent packages go to the same job.
 - `delegate_verdict(job)` gives the same verdict when you already know the job finished.
-- **Bare agy:** it has no skills or MCP servers of its own (`/delegate:agy-setup` once if `agy mcp list` shows
-  any). `lend` inlines skills; `mcp` lends Claude's MCP servers for this job only (`"server"` or
-  `"server/tool"`), released at `delegate_close`/`delegate_cancel`. If `delegate_start` returns
+- **Bare by default:** a job starts without the user's MCP servers, skills, plugins, agents and hooks (their rules
+  files and sign-in stay). `config="user"` runs it with their whole setup; use it when they ask, or when `hint` says
+  agy found no sign-in. No setup step, and their files are never edited. `lend` inlines skills; `mcp` lends Claude's
+  MCP servers to this job only (`"server"` or `"server/tool"`). If `delegate_start` returns
   `repo_agy_config`, the repo's own `GEMINI.md`/`.agents/` load into every job there; tell the user once.
 
 ## Permissions (you maintain them)
@@ -39,7 +39,7 @@ before starting.
 - **Before `delegate_start`, run `delegate_permissions(check=[…])` on every command line the brief names**:
   each piece of a pipe or `&&` chain needs its own rule; `--only=g` does not cover `--only=g07`. For `cp`,
   grant the literal full command line.
-- A read-only baseline (`ls`, `cat `, `grep `, `git status|diff|log|show`) stays permanently. Never
+- A read-only baseline (`ls`, `cat `, `grep `, `git status|diff|log|show`) is allowed in every job. Never
   `command(*)`, a bare interpreter, `rm`, `sleep`, `curl`, `git push`, package managers, or
   `--dangerously-skip-permissions`. Remove one-off rules after the package. The list is global (shared by
   every project).

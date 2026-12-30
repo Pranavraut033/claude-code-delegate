@@ -3,12 +3,12 @@
   "owner": {
     "name": "Pranav Raut"
   },
-  "description": "Claude Code plans and checks; a worker does the work in place: a Claude Code subagent (Haiku, Sonnet or Opus), the Antigravity CLI (agy), Codex, opencode or any other command-line agent. The server snapshots, guards and runs your checks, and returns one verdict. MCP server + /delegate skill.",
+  "description": "Your agent plans and checks; a cheaper worker does the work in place: a Claude Code subagent, Codex, opencode, the Antigravity CLI (agy) or any other command-line agent. Every job gets a git snapshot, your own checks and one verdict. MCP server + /delegate skill.",
   "plugins": [
     {
       "name": "delegate",
       "source": "./",
-      "description": "Claude Code plans and checks; a worker does the work in place: a Claude Code subagent (Haiku, Sonnet or Opus), the Antigravity CLI (agy), Codex, opencode or any other command-line agent. The server snapshots, guards and runs your checks, and returns one verdict. MCP server + /delegate skill."
+      "description": "Your agent plans and checks; a cheaper worker does the work in place: a Claude Code subagent, Codex, opencode, the Antigravity CLI (agy) or any other command-line agent. Every job gets a git snapshot, your own checks and one verdict. MCP server + /delegate skill."
     }
   ]
 }

@@ -104,8 +104,10 @@ commands, stay on task, no code smuggled into files a command runs, report shape
   and the verdict hashes them (`protected_changed`, which makes `clean` false) [ext: read-only tests are the measured fix for test tampering; ours:
   a worker once hid a migration script in `__init__.py` and ran it through the allowed test runner].
 - **`outputs`**: files the commands generate (a timeline, a log, a mix), so they don't count as unattributed.
-- **`lend`**: skills or files the job needs, inlined into the brief file (default `["ponytail"]`; `[]` for
-  none). Lend the one context doc a package needs, not the whole CLAUDE.md (subagent workers start without it).
+- **`lend`**: skills or files the job needs, inlined into the brief file (default: none, or the
+  user's `DELEGATE_LEND`). Lend the one context doc a package needs, not the whole CLAUDE.md (subagent workers start without it).
+- **`config`** (launched workers only): `"bare"` leaves out the user's own MCP servers, skills and plugins, `"user"`
+  keeps them. Default: bare for agy, user for `codex`/`claude`; opencode has no bare mode. Pass it when the user asks.
 - Point at exact paths and line ranges so the worker doesn't explore. Give numbers, not adjectives. When a bug
   has cost time, carry a short "rules that cost hours" block in every later brief in that area.
 

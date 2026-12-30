@@ -6,8 +6,9 @@ what broke, and what the measurements actually said. It is written for anyone tr
 
 **Short version:** the plumbing works well — snapshots, audits, allow-lists, a live view, quota
 checks. But in every benchmark so far, routing work through agy **cost more Claude tokens than
-letting Claude do it**, at equal quality. The places where it might still win are work Claude
-cannot script and reading-heavy research. We have not proven either yet.
+letting Claude do it**, at equal quality. That is why 0.6 moved to cheap Claude subagents as the default
+worker (§10), and why 0.16 opened it to other CLIs and planners (§11). Whether delegating beats doing the work
+directly is still not measured.
 
 ---
 
@@ -182,7 +183,7 @@ repo. So `agy_start` now reports a repo's agy files instead (`repo_agy_config`).
 
 ## 7. Where the savings might really be
 
-We asked agy to research cheaper orchestration (report: [`docs/research/cheaper-orchestration.md`](docs/research/cheaper-orchestration.md)).
+We asked agy to research cheaper orchestration (the report is no longer in the repo; what held up is below).
 We verified the flags it names against `claude --help`; community claims in it are marked as such
 (its summary overstates a "60 % coordination penalty" that comes from a community site, not docs).
 
@@ -262,7 +263,7 @@ counts and concluded the opposite; the transcripts showed ~20k.) Not yet confirm
 - **Never trust a worker's report** — code or research. Audit in tiers; check the claims you act on.
 - **Small work stays with Claude.** Orchestration has a floor cost.
 - **Every denial is expensive**; grant up front, keep the allow-list narrow, clean up after.
-- **Write down what surprised you** — [`skills/agy/references/models.md`](skills/agy/references/models.md)
+- **Write down what surprised you** — [`models.md`](skills/delegate/references/models.md)
   is a growing per-model log of timings and quirks.
 
 ## 9. Where it stands, and what could come next
@@ -296,7 +297,7 @@ paid is not paid again: the real cost is only the brief, the start and the verdi
 
 ## 10. 0.6: the worker was never the cost — renamed to delegate
 
-A real 8-job session (Ep 3 of a fan series, 2026-10-20) was the first multi-job test. Every job landed, and
+A real 8-job session (2026-10-20) was the first multi-job test. Every job landed, and
 the numbers moved the question. Measured from the transcript: 208 Claude calls, the context grew to ~540k, so
 each call re-read ~315k cached tokens; orchestration took 13–34 calls per job. A research pass the next day
 (sources in `skills/delegate/references/orchestration.md`) priced it: one Sonnet call at that context ≈ $0.03,
@@ -326,7 +327,21 @@ had prefixed every listed command with exactly that. 0.6.2 fixed the match, but 
 gate for Claude workers altogether: they run under the session's own permissions, and the verdict still catches
 out-of-scope, unattributed and protected-file changes after the run.
 
-## 11. Help wanted
+## 11. 0.8 to 0.17: other models, other planners, and an outside look
+
+- **0.8–0.13:** Opus workers for creative work, with one question to the user first; agy models read at runtime; a
+  scoreboard of every stored verdict. It showed that most "out of scope" flags came from a parallel job's files.
+- **0.14–0.15:** plans became files (`spec.json` and one brief per cluster), so nothing is retyped on the way to a
+  worker. [Benchmark 6](benchmarks/06-workflow/RESULTS.md): the plugin's lean worker cost about half of the default
+  agent with the same models.
+- **0.16:** any MCP client can plan, and Codex, opencode, `claude -p` or your own CLI can build.
+- **0.17:** we had an agent review the repo as a stranger. It found that a fresh install failed for anyone without the
+  author's own skill, that a discard could delete ignored files, and that a verdict could be clean after an edit git
+  can't see. It also ended the agy setup step: workers now start bare or with your setup, per job.
+
+Details per version are in the [changelog](CHANGELOG.md).
+
+## 12. Help wanted
 
 If you have run a Claude-orchestrates-a-cheaper-agent setup and found it **does** save tokens,
 we would love to know what was different: task type, orchestrator setup, model, numbers. Issues

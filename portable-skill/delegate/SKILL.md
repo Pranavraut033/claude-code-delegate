@@ -20,6 +20,8 @@ You plan, decide and check. A worker edits the files in place. Nothing is commit
    - `commands`: every other command line the worker needs, exactly as written.
    - `protect`: tests and fixtures the checks depend on.
    - `lend=[]` unless you want a skill or file inlined into the brief.
+   - `config="bare"` leaves out the user's own MCP servers, skills and plugins, `"user"` keeps them (default: bare for
+     agy, user for other CLIs). Pass it only when the user asks for one.
    - If it returns `ask_user`, put that question to the user, then start again with `opus_ok`.
 5. **Wait.** Call `delegate_wait(job, timeout_s=540)` until the state is no longer `running` (use a smaller timeout if
    your client cuts tool calls short). Don't edit the job's files, tests or checks meanwhile.

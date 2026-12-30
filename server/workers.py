@@ -10,6 +10,7 @@ Every round is one process, run in the job's folder: `start` for round 1, `resum
                   Without "{prompt}" the brief goes to stdin. No `resume`: the worker takes no fix-up rounds.
   options         groups of arguments; a group is dropped when a placeholder in it ({model}, {effort}) is empty.
   network         arguments added when the job was started with network=True.
+  bare            arguments that leave out the user's own setup (config="bare"). No `bare`: only config="user" works.
   allow           [flag, template] pre-approving the job's exact command lines, e.g. ["--allowedTools", "Bash({command})"].
   format          which parser reads stdout: codex, claude, opencode, or text (no edit attribution).
   stall_s         seconds without output before the job reads as stalled.
@@ -26,6 +27,7 @@ WORKERS = {
         "options": [["-c", 'sandbox_mode="workspace-write"'], ["-c", 'approval_policy="never"'],
                     ["-m", "{model}"], ["-c", 'model_reasoning_effort="{effort}"']],
         "network": ["-c", "sandbox_workspace_write.network_access=true"],
+        "bare": ["--ignore-user-config"],  # config.toml, so also custom providers and the default model; sign-in stays
         "format": "codex"},
     # captured on Claude Code 2.1.358. For hosts without Claude Code's Agent tool
     "claude": {
@@ -36,6 +38,7 @@ WORKERS = {
                     ["--model", "{model}"], ["--effort", "{effort}"]],
         "network": ["--allowedTools", "WebFetch", "WebSearch"],
         "allow": ["--allowedTools", "Bash({command})"],
+        "bare": ["--safe-mode"],  # no CLAUDE.md, skills, plugins, hooks; sign-in and permissions stay
         "format": "claude"},
     # captured on opencode 1.19.6. It prints a tool only once it has finished, so a long command is silent
     "opencode": {
@@ -70,7 +73,7 @@ def binary(w):
     return shutil.which(exe) or shutil.which(exe, path=str(Path.home() / ".local/bin"))
 
 
-def argv(w, prompt, model="", effort="", session="", network=False, commands=()):
+def argv(w, prompt, model="", effort="", session="", network=False, commands=(), bare=False):
     """The command for one round, and what to write to its stdin."""
     fill = {"{model}": model or "", "{effort}": effort or "", "{session}": session or "", "{prompt}": prompt}
 
@@ -80,6 +83,8 @@ def argv(w, prompt, model="", effort="", session="", network=False, commands=())
     for group in w.get("options") or []:
         if all(fill[k] for a in group for k in ("{model}", "{effort}") if k in a):
             opts += [sub(a) for a in group]
+    if bare:
+        opts += w.get("bare") or []
     if network:
         opts += w.get("network") or []
     if commands and w.get("allow"):

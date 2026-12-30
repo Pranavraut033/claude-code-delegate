@@ -6,7 +6,7 @@
 
 **One agent plans. A cheaper one builds. You read one checked verdict.**
 
-![version](https://img.shields.io/badge/version-0.16.0-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE) ![Claude Code](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=anthropic&logoColor=white) ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2) ![platform](https://img.shields.io/badge/runs_on-macOS_·_Linux-lightgrey)
+![version](https://img.shields.io/badge/version-0.17.0-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE) ![Claude Code](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=anthropic&logoColor=white) ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2) ![platform](https://img.shields.io/badge/runs_on-macOS_·_Linux-lightgrey)
 
 [Quick start](#quick-start) · [Usage](#usage) · [Workers](#workers) · [Reference](docs/reference.md) · [The story](JOURNEY.md)
 
@@ -16,7 +16,8 @@ An MCP server and Claude Code plugin for multi-file jobs. Keep your main agent f
 
 - **Fewer expensive turns.** Workers do the reading and editing in their own context.
 - **Checked, not trusted.** Your tests decide, and changes out of scope are flagged.
-- **Easy to undo.** Every job has a git snapshot. Nothing is committed.
+- **Easy to undo.** In a git repo, every job starts with a snapshot you can restore. Nothing is committed.
+- **Your setup stays yours.** Workers start bare or with your own config, per job. Your config files are not changed.
 
 ## How it works
 
@@ -41,8 +42,6 @@ Your agent sets itself up and tells you when to restart it. You need [`uv`](http
 | **opencode** | [opencode.json entry](INSTALL.md#opencode) |
 | **agy** | [mcp_config.json entry](INSTALL.md#antigravity-cli-agy) |
 | **Others** | [any MCP client](INSTALL.md#any-other-agent-with-mcp-support) |
-
-To use agy as a worker from Claude Code, run `/delegate:agy-setup` once.
 
 </details>
 
@@ -78,7 +77,7 @@ Follow any launched worker live with the `watch_cmd` you get back:
 
 ## Does it save anything?
 
-On one four-part job, all setups gave equal quality (one run each):
+On one four-part job, all setups gave equal quality (one run each). This is the workers' cost only: the planner's own tokens are extra, and doing the job without workers was not measured.
 
 | Setup | Worker cost |
 |---|---:|
@@ -93,6 +92,7 @@ For small jobs, doing the work directly is often cheaper. agy did not save Claud
 - [Reference](docs/reference.md): tools, configuration, safety, gotchas
 - [Install and update](INSTALL.md) and [other workers](skills/delegate/references/workers.md)
 - [The journey](JOURNEY.md): what broke and what we learned
+- [Changelog](CHANGELOG.md)
 - [Moving from agy-worker](docs/reference.md#moving-from-agy-worker)
 
 ## Contributing
