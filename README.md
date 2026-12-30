@@ -2,87 +2,130 @@
 
 # 🤖 delegate
 
-**Claude plans. A cheaper worker builds. You watch; Claude checks one verdict.**
+**One agent plans. A cheaper one builds. You read one checked verdict.**
 
-A Claude Code plugin that cuts a job into clusters and hands each one to the cheapest worker that will finish it — a Claude Code subagent on **Haiku**, **Sonnet** or **Opus** (creative work, asked once per session), the **Antigravity CLI** (`agy`, Gemini), **Codex**, **opencode** or any other command-line agent — then checks every change with a snapshot, a guard and your own machine checks.
-
-![version](https://img.shields.io/badge/version-0.16.0-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE) ![Claude Code](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=anthropic&logoColor=white) ![workers](https://img.shields.io/badge/workers-Haiku_·_Sonnet_·_Opus_·_agy_·_Codex_·_opencode-4285F4) ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2) ![python](https://img.shields.io/badge/python-3.10%2B_·_uv-3776AB?logo=python&logoColor=white) ![platform](https://img.shields.io/badge/tested_on-macOS-lightgrey?logo=apple)
-
-**📖 New here? Read [the journey](JOURNEY.md)** — why we built this, what broke, and what the benchmarks really showed.
-
-*Formerly **agy-worker** (agy only). See [Moving from agy-worker](#-moving-from-agy-worker).*
+![version](https://img.shields.io/badge/version-0.16.0-blue) [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE) ![Claude Code](https://img.shields.io/badge/Claude_Code-plugin-D97757?logo=anthropic&logoColor=white) ![workers](https://img.shields.io/badge/workers-Claude_·_agy_·_Codex_·_opencode-4285F4) ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2) ![python](https://img.shields.io/badge/python-3.10%2B_·_uv-3776AB?logo=python&logoColor=white) ![platform](https://img.shields.io/badge/runs_on-macOS_·_Linux-lightgrey)
 
 </div>
 
-## ⚡ How it works
+delegate is an MCP server and Claude Code plugin for people who give coding agents multi-file jobs. The agent you talk to plans and splits the job; other agents do the edits in your working tree: Claude Code subagents, Codex, opencode, the Antigravity CLI (`agy`), or any command-line agent you describe in a few lines of JSON. Every job gets a git snapshot, a scope, and your own checks, and comes back as one verdict.
 
-Claude plans on the strongest model and groups the work into clusters (tasks that share files or one repeated pattern). For each cluster it writes a brief with machine checks and calls `delegate_start`, which snapshots the tree and writes the guarded brief to a file. A **subagent worker** (the default) is then spawned by Claude with the fields `delegate_start` returns, so you see it working in the app; an **agy worker** is launched by the server and you follow it with `watch`. When the worker finishes, `delegate_verdict` runs the checks and returns one verdict: done or not, each check, scope, guard denials, protected and unattributed changes, and a short diff sample. Claude reads that, not the diff; a full diff audit happens only when you ask.
-
-```mermaid
-sequenceDiagram
-    participant You
-    participant Claude as Claude Code (orchestrator)
-    participant S as delegate server
-    participant W as worker (Haiku/Sonnet subagent, or agy)
-    Claude->>S: delegate_start(brief, allowed_files, checks, commands, protect)
-    S->>S: git snapshot (HEAD & index untouched), brief.md
-    S-->>Claude: agent fields (subagent) / wait_cmd (agy)
-    Claude->>W: Agent(delegate:worker, model=haiku) — or the server launches agy
-    W->>W: edit files, run checks
-    You-->>W: watch it live in the app (or `watch` for agy)
-    Claude->>S: delegate_verdict(job)
-    S-->>Claude: one verdict: checks, scope, denials, protected/unattributed, diff sample
-    Claude->>W: fix-up: SendMessage the same worker (or delegate_resume for agy)
-    Claude->>S: delegate_discard — revert anything bad (optional)
-```
+[The journey](JOURNEY.md) tells why this exists, what broke, and what the benchmarks showed. Formerly **agy-worker**: see [Moving from agy-worker](#-moving-from-agy-worker).
 
 ## ✨ Why
 
-- **The orchestrator's turns are the cost, not the worker.** Every Claude call re-reads the whole session; one Sonnet call at a 315k context costs about as much as a whole Haiku worker job. So Claude plans and checks in a few calls, and the reading and editing happen in a worker's own small context.
-- **Opus plans, Sonnet runs the loop.** In the desktop app an Opus or Fable session writes the plan and the briefs, starts a fresh Sonnet session to run the dispatch, wait, verdict and fix-up loop (half the cache-read price per call), and reviews and rates the result once. The verdict records which model orchestrated and `delegate_scoreboard` compares them.
-- **Cheap model first, escalate on evidence.** Mechanical clusters go to Haiku; a failed check gets one fix-up, then the cluster is re-delegated to Sonnet; Claude does it itself only after that.
-- **Checked, not trusted.** The verdict hashes the files the checks depend on and lists any change outside the job's files or made without an edit step; any of them makes `clean` false. Telling a model not to cheat barely works (see [the reference](skills/delegate/references/orchestration.md#5-worker-failure-modes-and-guards)).
-- **In place, with snapshot diff/revert.** No worktree; an independent git snapshot lets you diff and revert exactly what the job changed.
-- **Any agent on either side.** Workers can be Codex, opencode, `claude -p` or a CLI you describe in a few lines of JSON, and the planner can be any MCP client ([other hosts](hosts/README.md)).
-- **agy when you want Google's quota.** Long unattended runs or a nearly spent Claude limit can go to Gemini instead.
+- **The planner's turns are the main cost.** Every call re-reads the whole session; one Sonnet call at a 315k context costs about as much as a whole Haiku worker job. So the planner spends a few calls, and the reading and editing happen in a worker's own small context.
+- **Any agent on either side.** The planner can be Claude Code, Codex or another MCP client. The worker can come from a different vendor and use that vendor's quota.
+- **Checked, not trusted.** The verdict runs your checks, hashes the files they depend on, and lists changes outside the job's files or made without an edit step.
+- **In place, and reversible.** No worktree and no commits; a separate git snapshot lets you diff and revert exactly what the job changed.
+- **Cheap model first.** In Claude Code, mechanical work goes to Haiku. A failed check gets one fix-up, then the job moves to Sonnet, then back to the planner.
 
 ## 🚀 Quick start
 
-**Requirements**: Claude Code, `uv` and `python3` on `PATH`, a git repo for diff/revert. For the agy backend: `agy` signed in (`agy models`); for Codex, opencode or `claude` workers: that CLI, signed in.
+You need [`uv`](https://docs.astral.sh/uv/), a git repo (for diff and revert), and at least one worker: Claude Code itself, or `codex`, `opencode`, `claude` or `agy` installed and signed in.
+
+### Claude Code
 
 ```text
 /plugin install delegate --marketplace Pranavraut033/claude-code-delegate
 ```
 
-(or `/plugin marketplace add Pranavraut033/claude-code-delegate`, then `/plugin install delegate@delegate`). Restart Claude Code; `/mcp` should list delegate.
+Restart Claude Code; `/mcp` should list delegate. Using agy? Run `/delegate:agy-setup` once. It moves agy's own MCP servers, skills and plugins to `~/Documents/agy-config-archive-<date>/`, with a `restore.sh`, so they don't load into every job.
 
-Then, at the start of a session or in the middle of one:
+### Codex and other agents
 
-```text
-/delegate [task]
+Clone the repo, then add the server to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.delegate]
+command = "uv"
+args = ["run", "--script", "/path/to/claude-code-delegate/server/server.py"]
+env_vars = ["DELEGATE_WORKER"]
+startup_timeout_sec = 60
+tool_timeout_sec = 660
 ```
 
-From then on Claude decides per job whether to delegate it, and to which worker, and says in one line why. Or just ask:
+[hosts/README.md](hosts/README.md) explains these settings, has the configuration for opencode and agy, and shows how to install the skill that teaches the agent the workflow.
+
+## 💬 Usage
+
+In Claude Code, `/delegate [task]` turns it on for the session. From then on Claude decides per job whether to delegate it, and says why in one line. Or just ask:
 
 > orchestrate this: add soft-delete to the five models and their handlers, tests must pass
 
-**Track the usage:** `/delegate --usage [folder]` does the same and keeps `DELEGATE-LOG.md`: one row per job (worker, tokens, orchestrator calls, rounds, verdict, any re-tag to a stronger model), your Claude usage % before and after, and one line per problem met. Share it in an issue if you'd like to help tune the tiering.
+> hand the test migration to codex, use its default model
 
-**agy backend, first time:** run `/delegate:agy-setup`. It makes agy bare (its own MCP servers, skills, plugins and agents move to `~/Documents/agy-config-archive-<date>/` with `restore.sh`; your rules stay). Watch an agy job live in any terminal:
+> run the render package on agy, I'll watch it
+
+`/delegate --usage [folder]` also keeps a `DELEGATE-LOG.md`: one row per job (worker, tokens, rounds, verdict) and one line per problem.
+
+Follow a launched worker (not a subagent) live from any terminal, using the `watch_cmd` that `delegate_start` returns:
 
 ```bash
-uv run --script ~/.claude/plugins/cache/delegate/delegate/<version>/server/server.py watch [job]
+uv run --script /path/to/claude-code-delegate/server/server.py watch
 ```
 
-**Codex, opencode and other workers:** name one in the request ("hand the tests to codex"). Claude passes `backend="codex"` with a model id or `"default"`. To add your own CLI, see [workers.md](skills/delegate/references/workers.md#add-a-worker).
+**Add your own worker** in `~/.local/state/delegate/workers.json`. This shows the shape; the aider entry has not been run:
 
-**Not using Claude Code?** Codex and other MCP clients can be the planner too: [hosts/README.md](hosts/README.md).
+```json
+{
+  "aider": {
+    "start": ["aider", "--yes-always", "--no-auto-commits", "{options}", "--message", "{prompt}"],
+    "options": [["--model", "{model}"]]
+  }
+}
+```
+
+Every key is described in [workers.md](skills/delegate/references/workers.md#add-a-worker).
+
+## ⚡ How it works
+
+The planner groups tasks that share files or a pattern into clusters and writes a brief with machine checks for each.
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant P as Planner (Claude Code, Codex, …)
+    participant S as delegate server
+    participant W as Worker (subagent, codex, opencode, claude, agy, …)
+    You->>P: the job
+    P->>S: delegate_start(backend, model, brief, allowed_files, checks)
+    S->>S: git snapshot (HEAD and index untouched)
+    alt Claude Code subagent
+        S-->>P: agent fields
+        P->>W: Agent(delegate:worker)
+    else command-line worker
+        S->>W: launch in your working tree
+    end
+    W->>W: edit files, run checks
+    P->>S: delegate_verdict(job)
+    S-->>P: checks, scope, denials, unexplained changes, diff sample, clean or not
+    opt not clean
+        P->>S: delegate_resume (fix-up) or delegate_discard (revert)
+    end
+    P-->>You: what changed and what was verified
+```
+
+The planner reads the verdict, not the diff; ask for a full audit when you want one. For long jobs in the desktop app, an Opus session can write the plan and let a fresh Sonnet session run the loop.
+
+## 🧠 Choosing a worker
+
+| Worker | Use for | Cost |
+|---|---|---|
+| **Haiku** subagent | One fixed, already-decided pattern across files; migrations, renames, extraction — with a machine check | $0.10/$0.50 per M tokens up to a 100k prompt; draws on your Claude plan |
+| **Sonnet** subagent | Diagnosis, ambiguity, multi-step changes; a cluster Haiku failed | $2/$10 per M |
+| **Opus** subagent | Creative clusters: prose, copy, naming, content. Claude asks you once per session before using it | $4/$20 per M |
+| **agy** (`model="haiku"\|"sonnet"\|"opus"` → the cheapest model in `agy models` at least that smart at high effort, by `server/models.json`; today Helium) | Long unattended runs, or when Claude's limit is nearly spent (Google quota pool) | not cheaper in Claude tokens (benchmarks below) |
+| **codex**, **opencode**, **claude** or your own CLI | Another vendor's quota or model on a cluster; the only workers besides agy when the planner is not Claude Code | not benchmarked yet |
+| **The planner itself** | Anything under ~3 tool calls, or that would take more than ~5 orchestrator calls to brief and check; all visual judgment | — |
+
+Evidence and sources: [orchestration.md](skills/delegate/references/orchestration.md); agy model notes: [models.md](skills/delegate/references/models.md) and [agy.md](skills/delegate/references/agy.md).
 
 ## 🧰 Tools
 
 | Tool | Description |
 |---|---|
-| `delegate_start` | Snapshot and start a job in place in cwd. `backend="subagent"` (default) writes the guarded brief and returns `agent` fields for the Agent tool (`delegate:worker`, `model="haiku"`/`"sonnet"`/`"opus"`); `backend="agy"` launches agy; `backend="codex"`/`"claude"`/`"opencode"` or your own launches that CLI. `checks=[…]` run after the worker (required for agy; `[]` opts out); `commands=[…]` the exact command lines it may run; `protect=[…]` files the checks depend on; `outputs=[…]` files the commands generate; `lend=[…]` skills inlined into the brief. `spec=<spec.json>, cluster="c1"` reads the brief and every argument from a plan's spec file instead (a manager session never retypes them). agy only: `mcp=[…]`, `handoff`, `network`, `timeout_s`. |
+| `delegate_start` | Snapshot and start a job in place in cwd. `backend="subagent"` (default in Claude Code, not available elsewhere) writes the guarded brief and returns `agent` fields for the Agent tool (`delegate:worker`, `model="haiku"`/`"sonnet"`/`"opus"`); `backend="agy"` launches agy; `backend="codex"`/`"claude"`/`"opencode"` or your own launches that CLI. `checks=[…]` run after the worker (required for every backend but `subagent`; `[]` opts out); `commands=[…]` the exact command lines it may run; `protect=[…]` files the checks depend on; `outputs=[…]` files the commands generate; `lend=[…]` skills inlined into the brief. `spec=<spec.json>, cluster="c1"` reads the brief and every argument from a plan's spec file instead (a manager session never retypes them). `model` is always required. All launched workers: `network`, `timeout_s`. Codex, opencode, `claude`: `effort`. agy only: `mcp=[…]`, `handoff`. |
 | `delegate_workers` | Which backends this machine can run, and what each supports. |
 | `delegate_scoreboard` | Per worker model, from every stored verdict: jobs, first-round pass and clean rate, rounds, time, tokens, average rating; `thin` under 5 jobs. Also written to `scoreboard.json`. |
 | `delegate_rate` | Opus or Fable orchestrator only: rate a job 1–5; updates the stored per-model average. |
@@ -90,9 +133,9 @@ uv run --script ~/.claude/plugins/cache/delegate/delegate/<version>/server/serve
 | `delegate_status` | One job's progress: state, steps, edits, commands, denials, the worker's final report. With no job, lists recent jobs. |
 | `delegate_wait` | Block until a job finishes or stalls; returns its status. |
 | `delegate_diff` | Changed files against the snapshot, out-of-scope and unattributed edits, the diff. |
-| `delegate_resume` | Fix-up round. Subagent jobs: returns the text to SendMessage to the same worker. agy jobs: next message to the live session (restarts with new rules after a denial). |
+| `delegate_resume` | Fix-up round. Subagent jobs: returns the text to SendMessage to the same worker. agy: next message to the live session (restarted after a denial). Other CLIs: a new process on the same conversation. |
 | `delegate_discard` | Restore files from the pre-job snapshot; delete files the worker created. |
-| `delegate_close` / `delegate_cancel` | End or kill an agy session (subagent jobs: stop the worker with TaskStop). |
+| `delegate_close` / `delegate_cancel` | End an agy session / kill a launched worker (subagent jobs: stop the worker with TaskStop). |
 | `delegate_permissions` | agy only: read or edit agy's allow-list; `check=[…]` tests a brief's commands first. |
 | `delegate_usage` | agy only: remaining 5-hour and weekly quota pools and reset times. |
 
@@ -108,7 +151,7 @@ uv run --script ~/.claude/plugins/cache/delegate/delegate/<version>/server/serve
 
 ## 🪤 Gotchas from real use
 
-- **Parallel jobs need the same `commands` list.** The guard config is shared, so the most recently started job's list wins and another job's commands get refused. Give every job the union of all commands and disjoint `allowed_files`, or start them one at a time. Since 0.10 a file another overlapping job in the repo may edit is listed under `sibling`, not `out_of_scope`, so it no longer makes the verdict unclean (replayed over 200 stored verdicts: first-round clean 66 → 97).
+- **Parallel jobs need disjoint `allowed_files`.** A file that another overlapping job may edit is listed under `sibling`, not `out_of_scope`, so it doesn't make the verdict unclean. Two jobs given the same folder still flag each other's files; use globs.
 - **`lend` can't resolve `anthropic-skills:` names.** Pass the `SKILL.md` path instead: `find ~/.claude/skills/synced -name SKILL.md`.
 - **agy's headless shell runs Node 16.** Anything needing Node 20+ must be granted and briefed with an explicit `env PATH=...` prefix.
 - **`gemini-4-argon-medium` can think for over 5 minutes, write nothing and be marked stalled.** Resume with "write files early, keep thinking short".
@@ -116,18 +159,63 @@ uv run --script ~/.claude/plugins/cache/delegate/delegate/<version>/server/serve
 - **A big job can drain the Gemini pool mid-job** (about 70 h reset). Check `delegate_usage` first, and keep visual iteration in Claude.
 - **agy research invents citations.** In one run 18 of 70 URLs returned 404, and a fix-up round invented 3 more while reporting them "verified". A URL liveness check catches invented links but not wrong claims, so research output needs a claim-against-page check before use.
 
-## 🧠 Choosing a worker
+## ⚙️ Configuration
 
-| Worker | Use for | Cost |
+| Setting | What it does | Default |
 |---|---|---|
-| **Haiku** subagent (default) | One fixed, already-decided pattern across files; migrations, renames, extraction — with a machine check | $0.10/$0.50 per M tokens up to a 100k prompt; draws on your Claude plan |
-| **Sonnet** subagent | Diagnosis, ambiguity, multi-step changes; a cluster Haiku failed | $2/$10 per M |
-| **Opus** subagent | Creative clusters: prose, copy, naming, content. Claude asks you once per session before using it | $4/$20 per M |
-| **agy** (`model="haiku"\|"sonnet"\|"opus"` → the cheapest model in `agy models` at least that smart at high effort, by `server/models.json`; today Helium) | Long unattended runs, or when Claude's limit is nearly spent (Google quota pool) | not cheaper in Claude tokens (benchmarks below) |
-| **codex**, **opencode**, **claude** or your own CLI | Another vendor's quota or model on a cluster; the only workers besides agy when the planner is not Claude Code | not benchmarked yet |
-| **Claude itself** | Anything under ~3 tool calls, or that would take more than ~5 orchestrator calls to brief and check; all visual judgment | — |
+| `DELEGATE_HOME` | Folder for job state, briefs, logs and `workers.json` | `~/.local/state/delegate` |
+| `DELEGATE_HOST` | Names the planner, if the server gets it wrong. `claude-code` turns on `backend="subagent"` | the name the MCP client sends |
+| `$DELEGATE_HOME/workers.json` | Adds workers, or overrides a built-in one: its command, options, or `tiers` (your names for its models) | none |
+| `server/models.json` | Scores and prices that map `haiku`/`sonnet`/`opus` to an agy model | shipped |
 
-Evidence and sources: [orchestration.md](skills/delegate/references/orchestration.md); agy model notes: [models.md](skills/delegate/references/models.md) and [agy.md](skills/delegate/references/agy.md).
+**Limits**
+- Tested on macOS (Claude Code and agy) and Linux (self-test, Codex, opencode, `claude`). Windows is not supported.
+- Subagent verdicts read Claude Code's transcripts, whose format is undocumented; an update can break edit and token attribution. The other CLIs' output formats can change too.
+- Claude Code may reject worker edits inside `~/.claude/`.
+- Gemini 4 Argon needs a paid tier and has a weekly pool.
+
+## 📊 Benchmarks
+
+All n = 1 per arm, on easy to medium jobs. Treat them as hints.
+
+**Claude workers** ([benchmark 6](benchmarks/06-workflow/RESULTS.md)): the same four-part job, equal quality in every arm.
+
+| Setup | Worker cost | Worker time |
+|---|---:|---:|
+| delegate: 3 Haiku + 1 Sonnet | $0.115 | 31 s |
+| Same models, default agent prompt | $0.247 | 44 s |
+| Opus workers plus an Opus verifier | $1.822 | 47 s |
+| agy (Gemini Helium), run later | $0.277 + cache reads | 33 s |
+
+**agy against Claude alone** (benchmarks [1](benchmarks/01-small/RESULTS.md), [2](benchmarks/02-large/RESULTS.md), [4](benchmarks/04-bare/RESULTS.md), [5](benchmarks/05-handoff/RESULTS.md)): every hidden check passed on both sides, but agy did not save Claude tokens in a fresh session.
+
+| Run | Claude tokens, relative to Claude alone |
+|---|---|
+| Three small tasks, first version | 1.21× |
+| 40-file migration, first version | 1.17× |
+| Bare agy, three tasks | 0.99–1.19× |
+| Bare agy, hand-off mode, three tasks | 0.99–1.15× |
+
+Most of that is a one-time setup of about 20k tokens. Inside a session where it's already paid, a hand-off job added an estimated 0.15–0.67× the new tokens of doing the work directly. agy was also 10–35× slower on these tasks, so it fits long unattended runs and days when your Claude limit is nearly spent.
+
+Codex, opencode and `claude` workers have not been benchmarked.
+
+## 🧭 Status
+
+**0.16.0** adds the command-line workers and planners other than Claude Code.
+
+- **Tested:** the real Codex 0.180.0, opencode 1.19.6 and Claude Code 2.1.358 programs through start, verdict and a fix-up round, against a mock model server. Codex also loads the server as its planner.
+- **Not tested yet:** those workers on real accounts, a full job planned by Codex, and opencode or agy as the planner.
+
+Version history: [models.md](skills/delegate/references/models.md).
+
+## 🤝 Contributing
+
+Issues and pull requests are welcome, above all results from real use: a `DELEGATE-LOG.md`, a benchmark run with the harness in [`benchmarks/`](benchmarks/), or a `workers.json` entry that works for another CLI. Run the self-test before a pull request; it calls no model:
+
+```bash
+uv run --script server/server.py selftest
+```
 
 ## 🔁 Moving from agy-worker
 
@@ -138,62 +226,14 @@ Evidence and sources: [orchestration.md](skills/delegate/references/orchestratio
 
 Tools are renamed `agy_*` → `delegate_*` and `/agy-worker:agy` → `/delegate`; `delegate_start` now defaults to `backend="subagent"`, so pass `backend="agy"` for agy jobs. Job state moved to `~/.local/state/delegate` (`DELEGATE_HOME`); old jobs stay in `~/.local/state/agy-worker`. The usage log is now `DELEGATE-LOG.md`.
 
-## 📊 agy benchmarks (history)
-
-These measured the agy backend only (Claude orchestrating agy vs Claude alone). They are why 0.6 moved to cheap Claude workers and a lean orchestrator; the subagent backend has not been benchmarked.
-
-Small tasks, measured 2026-10-19: Claude alone vs Claude orchestrating agy (`gemini-3.8-flash-medium`), Sonnet subagents, hidden checks, n = 1 per cell.
-
-| Task | Claude tokens (alone → with agy) | Wall time | Hidden checks |
-|---|---|---|---|
-| Rename across 6 files | 81k → 101k | 7 s → 135 s | 4/4 both |
-| CSV feature from a spec | 96k → 116k | 19 s → 190 s | 6/6 both |
-| Fix 3 planted bugs | 86k → 103k | 14 s → 211 s | 5/5 both |
-| **Total** | **264k → 319k (+21 %)** | **40 s → 536 s** | **15/15 both** |
-| Large package: 40-file API migration + type hints | 91k → 107k (+17 %) | 38 s → 1,050 s | 6/6 both |
-
-The rows above ran with agy's own MCP servers, skills and plugins loaded into every job (that doubled agy's per-turn overhead). [Benchmark 4](benchmarks/04-bare/RESULTS.md) (2026-10-20) reran with agy bare, ponytail lent and the v0.4 verdict loop, and added a task Claude can't script: categorise and summarise 30 support tickets.
-
-| Task (bare agy, v0.4.1) | Claude tokens (alone → with agy) | Wall time | Hidden checks |
-|---|---|---|---|
-| CSV feature from a spec | 96k → 96k (0.99×) | 19 s → 226 s | 6/6 both |
-| 40-file migration + type hints | 91k → 108k (1.19×) | 38 s → 1,406 s | 6/6 both |
-| 30-ticket triage (judgment) | 86k → 101k (1.18×) | 26 s → 363 s | 4/4 both, 97 % category accuracy both |
-
-[Benchmark 5](benchmarks/05-handoff/RESULTS.md) (v0.5.0) reran the same three tasks in **hand-off mode** (Claude reads one verdict, no diff reads): CSV 96k (0.99× Claude alone), migration 105k (1.15×), triage 95k (1.11×), all hidden checks passing. Skipping the diff reads saved only 1–6k against full audit.
-
-**Real-use estimate.** The totals above are per fresh subagent. Measured from the transcripts, each run starts at ~70k tokens (system prompt, tools, CLAUDE.md, memory) in both arms, and the agy arms then spend ~20k loading the skill and the agy tool definitions. In a real session both are paid once per session, not per job. What each job added after that:
-
-| Task | Claude alone | agy, full audit | agy, hand-off |
-|---|---|---|---|
-| CSV feature | 25k | 4.8k (0.19×) | 3.7k (0.15×) |
-| 40-file migration | 20k | 17.6k (0.88×) | 13.4k (0.67×) |
-| 30-ticket triage | 15k | 10.0k (0.67×) | 3.6k (0.24×) |
-
-So **once the skill is loaded, a hand-off job adds far less new context than doing the work**, and Claude does not have to handhold agy for that. Two costs remain: the ~20k setup in each session (the first job roughly breaks even, later jobs save), and per-call re-reads, since in a long session every tool call re-reads the whole session from cache at ~0.1× the input price. Hand-off took 4 calls on two tasks; on the migration the orchestrator polled with `agy_wait` and took 15. These are estimates from n = 1 runs, not a measured real-session benchmark.
-
-Per fresh run, agy **still costs** Claude tokens: the setup outweighs the job, and Claude alone is cheap at anything that fits in one read (it triaged all 30 tickets in 3 tool calls). The skill therefore keeps one-off small work in Claude ("too small for agy"). Where agy can still pay: packages long enough that Claude would otherwise spend many turns waiting (renders, build chains), and keeping your Claude session limit free while Gemini does the hours of work. Untested: reading-heavy research, and tasks far larger than one context. Plans, fixtures, checks and raw numbers: [`benchmarks/`](benchmarks/); the full story, including 22 jobs of real project use: [JOURNEY.md](JOURNEY.md).
-
-## 🧭 Status and next steps
-
-**v0.6.0** adds Claude Code subagent workers and makes them the default. The agy benchmarks above showed that the worker's price was never the issue: the orchestrator's calls were. So 0.6 keeps Claude's side to a handful of calls (a brief, a spawn, a verdict) and moves the reading and editing into a worker with its own small context, on the cheapest model that finishes. The subagent backend has passed the self-test and a first live run on Haiku (v0.6.1): a one-line edit came back with the right diff; a worker told to create an unlisted file and edit a protected one got both refused by the guard hook of the time, carried on and was reported unclean; the worker's spawn wrote 6.2k cache tokens. That run also found the two fixes in 0.6.1: commands now `cd` into the job's folder (a subagent's shell starts in the session's), and a report with a failed, skipped or blocked task is never clean. In real use that hook then denied every command (a `cd` prefix Claude Code strips before hooks run), so **0.7.0 drops the permission gate**: workers run under your session's permissions and the verdict catches scope and protected-file changes after the run. It is not a benchmark; the `--usage` log is how real misses (a cluster re-tagged from Haiku to Sonnet) feed back into the tiering rules.
-
-agy stays useful for:
-
-- 🔋 **Claude limit nearly spent**: Gemini quota is a separate pool.
-- ⏳ **Long unattended runs**: renders, build chains, long test suites; Claude reads one verdict at the end.
-- 🔎 **Research legwork**: many pages searched, downloaded or transcribed.
-
-Not planned: a separate headless orchestrator or babysitter model (over-engineering for an unmeasured saving). Details: [JOURNEY.md](JOURNEY.md).
-
 ## 📚 More
 
-<details><summary><b>Manual install</b></summary>
+<details><summary><b>Manual install in Claude Code</b></summary>
 
 1. Copy `skills/delegate` to `~/.claude/skills/delegate` and `agents/worker.md` to `~/.claude/agents/` (it is then `worker`, not `delegate:worker`: pass that as `subagent_type`).
 2. Add the MCP server:
    ```bash
-   claude mcp add --scope user delegate -- uv run --script /path/to/server/server.py
+   claude mcp add --scope user delegate -- uv run --script /path/to/claude-code-delegate/server/server.py
    ```
 
 </details>
@@ -209,18 +249,8 @@ Not planned: a separate headless orchestrator or babysitter model (over-engineer
 
 </details>
 
-<details><summary><b>Configuration & limitations</b></summary>
-
-- **`DELEGATE_HOME`**: where job metadata, briefs, agy streams and logs are kept (default `~/.local/state/delegate`).
-- **Subagent transcripts**: the verdict reads the worker's transcript under `~/.claude/projects/*/<session>/subagents/`. Its format is not documented by Anthropic, so a Claude Code update can break edit and token attribution; the self-test covers the shape seen on 2.1.306.
-- **Platforms**: tested on macOS. Linux should work but is untested. Windows is not supported yet (`os.killpg` for agy jobs).
-- **Protected paths**: Claude Code's safety boundaries may reject worker edits inside `~/.claude/`.
-- **agy quota**: Gemini 4 Argon needs a paid tier and has a weekly pool.
-
-</details>
-
 ---
 
-*Unofficial community project, not affiliated with or endorsed by Google or Anthropic. delegate edits agy's settings.json allow-list (agy backend), and lets workers edit files in your working tree — review what you grant.*
+*Unofficial community project, not affiliated with or endorsed by Google, OpenAI or Anthropic. delegate edits agy's settings.json allow-list (agy backend) and lets workers edit files in your working tree, so review what you grant.*
 
-MIT © 2026 Pranav Raut — see [LICENSE](LICENSE).
+MIT © 2026 Pranav Raut. See [LICENSE](LICENSE).
