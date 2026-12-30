@@ -90,8 +90,7 @@ Merge into `~/.gemini/config/mcp_config.json`:
 }
 ```
 
-Then install the skill (below). Tell the user not to run `/delegate:agy-setup` from Claude Code as well: it empties this
-list and the skills folder, so that agy starts bare as a worker.
+Then install the skill (below).
 
 ### Any other agent with MCP support
 
@@ -105,11 +104,11 @@ documentation or ask the user; don't guess. Then install the skill (below).
 It teaches the agent the workflow. Codex and opencode read it from here:
 
 ```bash
-mkdir -p ~/.agents/skills && cp -R ~/.local/share/delegate/hosts/delegate ~/.agents/skills/
+mkdir -p ~/.agents/skills && cp -R ~/.local/share/delegate/portable-skill/delegate ~/.agents/skills/
 ```
 
 If your agent reads skills from another folder, copy it there. If it has no skills, ask the user whether to add the body of
-`~/.local/share/delegate/hosts/delegate/SKILL.md` to their global instructions file.
+`~/.local/share/delegate/portable-skill/delegate/SKILL.md` to their global instructions file.
 
 ## 3. Check it and report
 

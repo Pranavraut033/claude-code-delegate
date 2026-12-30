@@ -20,20 +20,27 @@ object through a throwaway index (HEAD, branch and the real index are never touc
 delegate_diff shows exactly what changed and delegate_discard can put the worker's files back.
 Job state lives on disk under $DELEGATE_HOME/jobs, so jobs outlive a server restart.
 """
-import fnmatch, hashlib, itertools, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+import hashlib, itertools, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import workers
+
+BASELINE = ["command(ls)", "command(cat )", "command(head )", "command(tail )", "command(wc )",
+            "command(grep )", "command(rg )", "command(git status)", "command(git diff)",
+            "command(git log)", "command(git show)"]  # read-only; models explore with these even when told not to
 
 JOBS = Path(os.environ.get("DELEGATE_HOME") or Path.home() / ".local/state/delegate") / "jobs"
 AGY = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
 SETTINGS = Path.home() / ".gemini/antigravity-cli/settings.json"
 AGY_MCP = Path.home() / ".gemini/config/mcp_config.json"  # agy's global MCP list (CLI, app and IDE share it)
 CLAUDE_JSON = Path.home() / ".claude.json"
-DEFAULT_LEND = ("ponytail",)  # skills every job borrows unless the caller passes lend=[]
+# skills every job borrows unless the caller passes lend=[…]: none, or the user's own list in $DELEGATE_LEND
+DEFAULT_LEND = tuple(x.strip() for x in os.environ.get("DELEGATE_LEND", "").split(",") if x.strip())
+KEEP_DAYS = 30  # how long a job's snapshot is protected from git's pruning
 MODEL_MAP = Path(__file__).with_name("models.json")  # agy family -> Claude tier, plus measured index scores
 EFFORTS = ("low", "medium", "high", "xhigh")
+_FLAGS = set()  # what `agy --help` lists, read once per server process
 _MODELS = []  # `agy models` slugs, read once per server process
 OPUS_OK = {}  # {"ok": bool} once the user answered: one server process = one Claude session
 WRITE_TOOLS = {"replace_file_content", "multi_replace_file_content", "write_to_file", "sed_file",
@@ -89,8 +96,8 @@ def _guard(m, brief):
            "or a bot challenge, stop that source at once: never bypass, spoof or retry in a loop."
            if m.get("network") else "No network access.")
     lent = "".join(f"### {label}\n{text.strip()}\n\n" for label, text in m.get("lent_text", []))
-    if m.get("borrowed_mcp"):
-        lent += "### MCP servers you may use\n" + ", ".join(m["borrowed_mcp"]) + "\n\n"
+    if m.get("mcp"):
+        lent += "### MCP servers you may use\n" + ", ".join(m["mcp"]) + "\n\n"
     lent = f"LENT BY THE ORCHESTRATOR — follow these for this package\n\n{lent}" if lent else ""
     files = ", ".join(m["allowed"])
     if m.get("outputs"):
@@ -179,64 +186,64 @@ def _claude_mcp(name, top):
     raise KeyError(f"mcp: Claude has no MCP server '{name}' (user config, project config or .mcp.json)")
 
 
-def _borrow_mcp(m, items):
-    """Lend Claude's MCP servers to this job: add them to agy's global list (agy reads it only at
-    startup) and allow `server/*` or one `server/tool`. Released by delegate_close / delegate_cancel; a job
-    whose process is gone is released at the next delegate_start. ponytail: one JSON registry, no lock."""
-    reg_p = JOBS.parent / "borrowed.json"
-    reg = json.loads(reg_p.read_text()) if reg_p.exists() else {}
-    cfg = json.loads(AGY_MCP.read_text()) if AGY_MCP.exists() else {}
-    servers = cfg.setdefault("mcpServers", {})
-    rules = []
-    for it in items:
-        srv, _, tool = it.partition("/")
-        if srv not in servers:
-            servers[srv] = _claude_mcp(srv, m["top"] or m["cwd"])
-            reg.setdefault(srv, {"jobs": [], "ours": True})
-        reg.setdefault(srv, {"jobs": [], "ours": False})["jobs"].append(m["id"])
-        rules.append(f"mcp({srv}/{tool or '*'})")
-    AGY_MCP.parent.mkdir(parents=True, exist_ok=True)
-    AGY_MCP.write_text(json.dumps(cfg, indent=2) + "\n")
-    reg_p.parent.mkdir(parents=True, exist_ok=True)
-    reg_p.write_text(json.dumps(reg, indent=1))
-    delegate_permissions(add=rules)
-    m["borrowed_mcp"], m["borrowed_rules"] = [i.partition("/")[0] for i in items], rules
+def _mirror(src, dst, omit=()):
+    """A folder of symlinks to everything in src except `omit`."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for c in src.iterdir() if src.is_dir() else ():
+        if c.name not in omit:
+            (dst / c.name).symlink_to(c)
 
 
-def _release_mcp(m):
-    if not m.get("borrowed_mcp"):
-        return
-    reg_p = JOBS.parent / "borrowed.json"
-    reg = json.loads(reg_p.read_text()) if reg_p.exists() else {}
-    cfg = json.loads(AGY_MCP.read_text()) if AGY_MCP.exists() else {"mcpServers": {}}
-    for srv in m["borrowed_mcp"]:
-        e = reg.get(srv)
-        if not e:
-            continue
-        e["jobs"] = [j for j in e["jobs"] if j != m["id"]]
-        if not e["jobs"]:
-            if e.get("ours"):
-                cfg.get("mcpServers", {}).pop(srv, None)
-            reg.pop(srv)
-    AGY_MCP.write_text(json.dumps(cfg, indent=2) + "\n")
-    reg_p.write_text(json.dumps(reg, indent=1))
-    still = {r for jid in {j for e in reg.values() for j in e["jobs"]} for r in _load(jid).get("borrowed_rules", [])}
-    delegate_permissions(remove=[r for r in m["borrowed_rules"] if r not in still])
-    m["borrowed_mcp"] = []
-    _save(m)
+def _agy_home(m):
+    """$HOME for one agy job, or None for the user's own. agy has no flag that leaves out the user's setup, but it
+    finds all of it through $HOME. So a job gets a folder of links to the real home, in which only agy's folders differ:
+    config="bare" leaves out MCP servers, skills, plugins, agents and hooks and keeps rules, sign-in and conversations;
+    either way the MCP list also holds the servers lent to the job. The user's own files are never edited."""
+    bare, lent = m.get("config") == "bare", m.get("mcp") or []
+    if not bare and not lent:
+        return None
+    real, home = Path.home(), JOBS / m["id"] / "home"
+    gem, cfg = Path(".gemini"), Path(".gemini/config")
+    if not home.exists():
+        _mirror(real, home, {".gemini", ".agents"} if bare else {".gemini"})
+        _mirror(real / gem, home / gem, {"config", "antigravity-cli"} | ({"skills"} if bare else set()))
+        _mirror(real / gem / "antigravity-cli", home / gem / "antigravity-cli",
+                {"skills", "plugins", "plugin_data", "mcp"} if bare else ())
+        (home / cfg).mkdir()
+        for c in (real / cfg).iterdir() if (real / cfg).is_dir() else ():
+            if c.name != "mcp_config.json" and (not bare or c.name == "rules"):
+                (home / cfg / c.name).symlink_to(c)
+    # agy may have replaced this link with a copy of its own; a resumed job must see the user's current settings
+    own, theirs = home / gem / "antigravity-cli/settings.json", real / gem / "antigravity-cli/settings.json"
+    if theirs.exists():
+        own.unlink(missing_ok=True)
+        own.symlink_to(theirs)
+    servers = {} if bare or not AGY_MCP.exists() else json.loads(AGY_MCP.read_text()).get("mcpServers") or {}
+    for name in dict.fromkeys(i.partition("/")[0] for i in lent):
+        servers.setdefault(name, _claude_mcp(name, m["top"] or m["cwd"]))
+    f = home / cfg / "mcp_config.json"
+    f.unlink(missing_ok=True)
+    with open(os.open(f, os.O_WRONLY | os.O_CREAT, 0o600), "w") as o:  # may hold a server's tokens
+        json.dump({"mcpServers": servers}, o)
+    return home
 
 
-def _gc_borrowed():
-    reg_p = JOBS.parent / "borrowed.json"
-    if not reg_p.exists():
-        return
-    for jid in {j for e in json.loads(reg_p.read_text()).values() for j in e["jobs"]}:
+def _agy_permissions(m):
+    """The user's own rules, the read-only baseline and the lent MCP tools, as agy's --settings: for this session only."""
+    p = (json.loads(SETTINGS.read_text()).get("permissions") if SETTINGS.exists() else None) or {}
+    lent = [f"mcp({i.partition('/')[0]}/{i.partition('/')[2] or '*'})" for i in m.get("mcp") or []]
+    return {"permissions": {**p, "allow": list(dict.fromkeys([*(p.get("allow") or []), *BASELINE, *lent]))}}
+
+
+def _agy_flags():
+    """Flags this agy knows, so an older one is not started with a flag it rejects."""
+    if not _FLAGS:
         try:
-            m = _load(jid)
-        except FileNotFoundError:
-            continue
-        if not _alive(m):
-            _release_mcp(m)
+            r = subprocess.run([AGY, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            _FLAGS.update(re.findall(r"--[a-z][a-z-]+", r.stdout + r.stderr))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return _FLAGS
 
 
 def _repo_agy_config(top):
@@ -269,6 +276,64 @@ def snapshot(top):
         env = {**os.environ, "GIT_INDEX_FILE": str(idx)}
         _git(top, "add", "-A", env=env)
         return _git(top, "write-tree", env=env).decode().strip()
+
+
+def _pin(m):
+    """Keep the job's snapshot until KEEP_DAYS have passed (nothing else refers to the tree, so `git gc` would drop
+    it), and note which ignored files exist now: the snapshot does not hold them, so discard must not touch them."""
+    if not m.get("top"):
+        return
+    _git(m["top"], "update-ref", f"refs/delegate/{m['id']}", m["base"])
+    (JOBS / m["id"] / "ignored").write_bytes(
+        _git(m["top"], "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"))
+    for ref in _git(m["top"], "for-each-ref", "--format=%(refname)", "refs/delegate/").decode().split():
+        try:
+            old = time.time() - _load(ref.rsplit("/", 1)[1])["created"] > KEEP_DAYS * 86400
+        except (ValueError, KeyError):
+            continue  # not a job of this state folder: not ours to remove
+        if old:
+            _git(m["top"], "update-ref", "-d", ref)
+
+
+def _put_back(m, f):
+    """Return one file to the job's snapshot: "restored", "removed" (the worker created it), or why it was left alone.
+    A file is deleted only when the snapshot proves it was not there before."""
+    top, rel = Path(m["top"]), os.path.relpath(f, m["top"])
+    if rel.split(os.sep)[0] == os.pardir:
+        return "outside the repo: not in the snapshot"
+    if os.path.isdir(f) and not os.path.islink(f):
+        return "a folder: name its files"
+    parts = Path(rel).parts
+    for i in range(1, len(parts) + 1):
+        entry = _git(top, "ls-tree", "-z", m["base"], "--", ":(literal)" + "/".join(parts[:i])).decode()
+        if not entry:
+            break
+        mode, kind = entry.split()[:2]
+        if kind == "commit":
+            return "inside a nested git repo: not in the snapshot"
+    else:
+        data = _git(top, "cat-file", "blob" if mode == "120000" else "--filters", f"{m['base']}:{'/'.join(parts)}")
+        Path(f).parent.mkdir(parents=True, exist_ok=True)
+        if os.path.islink(f) or mode == "120000":
+            Path(f).unlink(missing_ok=True)
+        if mode == "120000":
+            os.symlink(data, os.fsencode(f))
+        else:
+            Path(f).write_bytes(data)
+            os.chmod(f, os.stat(f).st_mode | 0o111 if mode == "100755" else os.stat(f).st_mode & ~0o111)
+        return "restored"
+    if not os.path.lexists(f):
+        return "not there, and not in the snapshot"
+    rel, known = "/".join(parts), JOBS / m["id"] / "ignored"
+    if known.exists():
+        was = any(rel == x or (x.endswith("/") and rel.startswith(x))
+                  for x in os.fsdecode(known.read_bytes()).split("\0") if x)
+    else:  # a job started before 0.17 did not note them
+        was = subprocess.run(["git", "-C", str(top), "check-ignore", "-q", "--", rel]).returncode != 1
+    if was:
+        return "ignored by git and there before the job: not in the snapshot"
+    os.remove(f)
+    return "removed"
 
 
 def _meta_path(jid):
@@ -304,7 +369,8 @@ def _launch_cli(m, prompt, session=None):
     server (or the end of the host's session) loses nothing. The launch config is kept in the job's meta."""
     n, d = len(m["rounds"]) + 1, JOBS / m["id"]
     cmd, stdin = workers.argv(m["worker"], prompt, "" if m["model"] == "default" else m["model"],
-                              m.get("effort"), session, m.get("network"), _job_commands(m))
+                              m.get("effort"), session, m.get("network"), _job_commands(m),
+                              m.get("config") == "bare")
     (d / f"r{n}.prompt").write_text(stdin or "")
     with open(d / f"r{n}.prompt") as i, open(d / f"r{n}.jsonl", "w") as o, open(d / f"r{n}.err", "w") as e:
         p = subprocess.Popen(cmd, cwd=m["cwd"], stdin=i, stdout=o, stderr=e, env=workers.env(), start_new_session=True)
@@ -386,8 +452,14 @@ def _launch(m, prompt, conversation=None):
            "--mode", "accept-edits", "--model", m["model"]]
     if conversation:
         cmd += ["--conversation", conversation]
+    if "--no-server" in _agy_flags():  # a shared agy server would run the job with its own home and settings
+        cmd += ["--no-server"]
+    if "--settings" in _agy_flags():
+        cmd += ["--settings", json.dumps(_agy_permissions(m))]
+    home = _agy_home(m)
     p = subprocess.Popen(cmd, cwd=m["cwd"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=open(JOBS / m["id"] / f"s{seg}.err", "w"), text=True, bufsize=1,
+                         env={**workers.env(), **({"HOME": str(home)} if home else {})},
                          start_new_session=True)
     PROCS[m["id"]], m["pid"], m["seg"] = p, p.pid, seg
 
@@ -645,10 +717,36 @@ def _state(m, result):
     return "failed"
 
 
+def _glob(pattern):
+    """A path glob as a regex: * and ? stay inside one folder, ** crosses folders."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] in "*?":
+            out, i = out + ("[^/]*" if pattern[i] == "*" else "[^/]"), i + 1
+        elif pattern[i] == "[" and pattern.find("]", i + 2) > 0:
+            j = pattern.index("]", i + 2)
+            body = pattern[i + 1:j].replace("\\", "\\\\").replace("[", "\\[")
+            out, i = out + "[" + ("^" + body[1:] if body[0] == "!" else body) + "]", j + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out, re.S)
+
+
+def _is_glob_match(a, p):
+    try:
+        return bool(re.search(r"[*?\[]", a) and _glob(a).fullmatch(p))
+    except re.error:  # e.g. a folder named [z-a]
+        return False
+
+
 def _allowed(m, path, key="allowed"):
     p = os.path.realpath(path)
     for a in m.get(key) or []:
-        if p == a or p.startswith(a.rstrip("/") + "/") or fnmatch.fnmatch(p, a):
+        if p == a or p.startswith(a.rstrip("/") + "/") or _is_glob_match(a, p):
             return True
     return False
 
@@ -673,7 +771,7 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
                    lend: list[str] | None = None, timeout_s: int = 3600, network: bool = False,
                    check_timeout_s: int = 600, mcp: list[str] | None = None, handoff: bool = False,
                    opus_ok: bool | None = None, spec: str | None = None, cluster: str | None = None,
-                   effort: str | None = None, ctx: Context | None = None) -> dict:
+                   effort: str | None = None, config: str | None = None, ctx: Context | None = None) -> dict:
     """Start a worker on a work package (several related tasks), in place in `cwd` (absolute path).
     backend="subagent" (default in Claude Code, and only there; other hosts must name a backend): a Claude Code subagent does the work. Nothing is launched here: the job is
     snapshotted, the guarded brief is written to a file, and you get `agent` — pass its fields to the Agent tool
@@ -688,17 +786,19 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     headless in `cwd` under its own permissions. model: a model id that CLI accepts, or "default" for the one it is
     configured with; `effort`: its reasoning effort, optional. `checks` are required, as for agy; `mcp` does not
     apply. Then wait_cmd / watch_cmd / delegate_resume work as for agy, but each round is a new process.
+    `config`: "bare" runs the worker without the user's MCP servers, skills and plugins; "user" runs it with them.
+    Default: bare for agy, user for the other CLIs (opencode has no bare mode). The user's files are never edited.
     `brief` says the
     exact change, what done means, and which checks to run. `allowed_files` are the only
-    paths agy may edit (absolute, or relative to cwd; a directory or a glob also works).
+    paths agy may edit (absolute, or relative to cwd; a directory or a glob also works: * stays
+    in one folder, ** crosses folders).
     The brief is wrapped in a guard preamble. network=True lets a research job browse and
     download (it must stop on 401/403/429/CAPTCHA). `checks` are shell commands (your own, run
     in `cwd` with your permissions, not agy's) the waiter runs when agy finishes: you then get
     one verdict with scope, stat and each check's result instead of spending turns on them.
-    agy runs bare: it gets no skills or MCP servers of its own. `lend` lends skills or instruction
-    files for this job (Claude skill names, `plugin:skill`, or paths; default ["ponytail"], pass []
-    for none); they are inlined into the brief. `mcp` lends Claude's MCP servers ("server" for all its
-    tools, "server/tool" for one), enabled for this job only and released by delegate_close/delegate_cancel.
+    `lend` lends skills or instruction
+    files for this job (Claude skill names, `plugin:skill`, or paths; default none, or $DELEGATE_LEND); they are inlined into the brief. `mcp` lends Claude's MCP servers ("server" for all its
+    tools, "server/tool" for one), enabled for this job only (agy).
     Returns {job, git, wait_cmd, watch_cmd} immediately: run wait_cmd as a background shell task and
     read the verdict it prints. `handoff=True`: the owner audits, not you — give them watch_cmd (a
     live view that ends with the checks and the verdict) and end your turn; the agy session ends by
@@ -735,6 +835,11 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     cli = clis.get(backend)
     if cli and not workers.binary(cli):
         return {"error": f"{cli['start'][0]!r} is not installed or not on PATH. Installed here: {ready}"}
+    config = config or ("bare" if backend == "agy" else "user")
+    if config not in ("bare", "user"):
+        return {"error": f"config must be 'bare' or 'user', not {config!r}"}
+    if cli and config == "bare" and not cli.get("bare"):
+        return {"error": f"{backend} has no bare mode; use config='user'"}
     if cli and mcp:
         return {"error": f"mcp lending works with agy only; configure MCP servers in {backend} itself"}
     cfg = _map()
@@ -786,7 +891,7 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
          "timeout_s": timeout_s, "brief": brief, "network": network, "rounds": [], "created": time.time(),
          "checks": checks or [], "check_timeout_s": check_timeout_s,
          "outputs": [os.path.realpath(o if os.path.isabs(o) else os.path.join(cwd, o)) for o in outputs or []],
-         "backend": backend, "commands": commands or [],
+         "backend": backend, "config": config, "commands": commands or [],
          "protect": [os.path.realpath(o if os.path.isabs(o) else os.path.join(cwd, o)) for o in protect or []]}
     m["protect_hash"] = {p: _hash(p) for p in m["protect"]}
     try:
@@ -803,15 +908,16 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
         if opus_note:
             out["model_note"] = opus_note
         return out
-    _gc_borrowed()
-    if mcp:
-        try:
-            _borrow_mcp(m, mcp)
-        except (KeyError, json.JSONDecodeError) as e:
-            return {"error": str(e)}
+    m["mcp"] = mcp or []
+    try:
+        for it in m["mcp"]:
+            _claude_mcp(it.partition("/")[0], m["top"] or m["cwd"])
+    except (KeyError, json.JSONDecodeError) as e:
+        return {"error": str(e)}
     pools = _usage_pools(model)
     m["quota_before"] = {f'{p["pool"]} · {p["window"]}': p["left_pct"] for p in pools}
     (JOBS / m["id"]).mkdir(parents=True)
+    _pin(m)
     _launch(m, _guard(m, brief))
     if handoff:  # nobody will delegate_close it: EOF makes agy finish this turn, then exit
         PROCS.pop(m["id"]).stdin.close()
@@ -822,9 +928,9 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     if not top:
         out["warning"] = "not a git repo: delegate_diff and delegate_discard cannot work for this job"
     own = _repo_agy_config(top or cwd)
-    if own:
-        out["repo_agy_config"] = {"files": own, "note": "agy loads these by itself, so this job is not bare; "
-                                  "move them out of the repo and lend what a job needs instead"}
+    if own and config == "bare":
+        out["repo_agy_config"] = {"files": own, "note": "bare leaves out the user's setup, not the repo's: agy loads "
+                                  "these by itself"}
     low = [p for p in pools if p["left_pct"] < LOW_PCT]
     if low:
         out["quota_low"] = low
@@ -832,7 +938,7 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
 
 
 START_ARGS = {"brief", "cwd", "allowed_files", "backend", "model", "checks", "commands", "protect", "outputs", "lend",
-              "timeout_s", "network", "check_timeout_s", "mcp", "handoff", "opus_ok", "effort"}
+              "timeout_s", "network", "check_timeout_s", "mcp", "handoff", "opus_ok", "effort", "config"}
 
 
 def _start_from_spec(spec, cluster, ctx=None):
@@ -866,6 +972,7 @@ def _start_cli(m, brief, cli, effort):
     m["model"] = (cli.get("tiers") or {}).get(m["model"], m["model"])
     m["worker"], m["effort"] = cli, effort
     (JOBS / m["id"]).mkdir(parents=True)
+    _pin(m)
     try:
         _launch_cli(m, _guard(m, brief))
     except OSError as e:  # e.g. a {prompt} argument longer than the system allows
@@ -904,6 +1011,7 @@ def _start_subagent(m, brief, top):
     protected files are checked after the run by the verdict."""
     d = JOBS / m["id"]
     d.mkdir(parents=True)
+    _pin(m)
     (d / "brief.md").write_text(_guard(m, brief))
     m["rounds"] = [{"n": 1, "started": time.time()}]
     _save(m)
@@ -955,7 +1063,7 @@ def _verdict(job):
                  stat=d["stat"].strip().splitlines()[-1:] or ["no changes"])
         # changed inside the package without an agy edit step: another session, or agy running code it
         # wrote (benchmark 5: a migration script hidden in __init__.py, run via the allowed test command)
-        # declared outputs are expected to change without an edit step (Ep 3: every generator job read unclean)
+        # declared outputs are expected to change without an edit step (every generator job used to read unclean)
         v["unattributed"] = [f for f in d["not_from_worker_edits"]
                              if _allowed(m, _abs(m, f)) and not _allowed(m, _abs(m, f), "outputs")] if _attributed(m) else []
         if not _attributed(m):
@@ -965,6 +1073,8 @@ def _verdict(job):
         if changed:  # light quality check for free: one changed file, capped
             pick = changed[len(changed) // 2]  # ponytail: middle file, not random; the first is often trivial
             v["sample"] = {"file": pick, "diff": delegate_diff(job, files=[pick], max_chars=1500)["diff"]}
+    else:
+        v["out_of_scope"] = [f for f in _parse(m)[0] if not (_allowed(m, f) or _allowed(m, f, "outputs"))]
     # run the checks on every finished round: agy can finish its work and then get a 503 (status
     # ERROR), and the checks, not agy's status, decide whether the work is good
     if m.get("protect_hash"):  # a worker that edits what the checks read can make them pass (benchmark 5)
@@ -1236,7 +1346,7 @@ def _abs(m, p):
 
 def _report(m, text):
     """agy's `response` joins every text message of the round, progress included ('Rendering X (14%)...':
-    3.5k tokens before the result in the Ep 3 session). The report the guard asks for is the last block
+    3.5k tokens before the result in one real session). The report the guard asks for is the last block
     that opens with '1. done|skipped|failed'; without one, the end is where agy stopped. Paths relative.
     The raw text stays in the job's r*.jsonl."""
     starts = [x.start() for x in re.finditer(r"(?m)^[ \t]*1\.\s+(done|skipped|failed)\b", text)]
@@ -1305,7 +1415,11 @@ def delegate_status(job: str | None = None, steps: int = 5, full_report: bool = 
                                  if k in m["quota_after"]}
     if err and (state != "done" or "error" in err.lower()):
         out["stderr"] = err[-400:]
-    if _is_cli(m) and (result or {}).get("_denied_now"):
+    why = f"{(result or {}).get('error')} {err}"
+    if state == "failed" and m.get("backend") == "agy" and m.get("config") == "bare" and re.search(
+            r"sign.?in|log.?in|logged|auth|credential|keyring|keychain", why, re.I):
+        out["hint"] = "agy may not have found its sign-in from a bare job; start it again with config='user'"
+    elif _is_cli(m) and (result or {}).get("_denied_now"):
         out["hint"] = (f"The worker stopped on something its permissions refused (see `denied`), so its work may be "
                        f"partial. Allow it in {m['backend']}'s own configuration or tell the worker to do without, "
                        "then delegate_resume.")
@@ -1362,7 +1476,8 @@ def delegate_diff(job: str, files: list[str] | None = None, max_chars: int = 600
                _git(top, "diff", "--name-only", m["base"], now).decode().splitlines()]
     paths = ["--", *[os.path.relpath(_abs(m, f), top) for f in files]] if files else []
     diff = _git(top, "diff", m["base"], now, *paths).decode(errors="replace")
-    outside = [f for f in changed if not (_allowed(m, f) or _allowed(m, f, "outputs"))]
+    # the worker's own edits count too: git does not see a file outside the repo or an ignored one
+    outside = [f for f in dict.fromkeys(changed + edits) if not (_allowed(m, f) or _allowed(m, f, "outputs"))]
     sibs = _siblings(m) if outside else []
     sib = {f: o["id"] for f in outside for o in sibs if _allowed(o, f) or _allowed(o, f, "outputs")}
     return {"changed": [_rel(m, f) for f in changed],
@@ -1427,7 +1542,6 @@ def delegate_close(job: str) -> dict:
     if _is_cli(m):
         return {"job": job, "session": m["backend"], "note": "nothing to close: each round's process ends by itself"}
     _close(m)
-    _release_mcp(m)
     return {"job": job, "session": "closed"}
 
 
@@ -1445,7 +1559,6 @@ def delegate_cancel(job: str) -> dict:
     PROCS.pop(job, None)
     m["cancelled"] = True
     _save(m)
-    _release_mcp(m)
     return {"job": job, "state": "cancelled"}
 
 
@@ -1453,7 +1566,8 @@ def delegate_cancel(job: str) -> dict:
 def delegate_discard(job: str, files: list[str] | None = None) -> dict:
     """Put files back to the job's snapshot. Default: only files agy's own edit steps touched
     (so another session's work in the same tree is left alone); pass `files` (absolute) to
-    choose. Files agy created are deleted."""
+    choose. Files the worker created are deleted. Files the snapshot does not hold (outside the repo, or ignored by
+    git and there before the job) are never touched: `left_alone` lists them with the reason."""
     m = _load(job)
     if not m["top"]:
         return {"error": "job is not in a git repo; nothing to restore from"}
@@ -1463,18 +1577,21 @@ def delegate_discard(job: str, files: list[str] | None = None) -> dict:
         return {"error": "this worker's edits are not attributed: pass files=[…] (delegate_diff lists what changed)"}
     top = Path(m["top"])
     edits, *_ = _parse(m)
-    restored, removed = [], []
+    try:
+        _git(top, "cat-file", "-e", m["base"] + "^{tree}")
+    except RuntimeError:
+        return {"error": "the job's snapshot is gone (git pruned it); nothing was changed"}
+    out = {"restored": [], "removed": []}
     for f in ([_abs(m, x) for x in files] if files else edits):
-        rel = os.path.relpath(f, top)
         try:
-            data = _git(top, "show", f"{m['base']}:{rel}")
-            Path(f).write_bytes(data)
-            restored.append(f)
-        except RuntimeError:  # not in the snapshot: agy created it
-            if os.path.exists(f):
-                os.remove(f)
-                removed.append(f)
-    return {"restored": [_rel(m, f) for f in restored], "removed": [_rel(m, f) for f in removed]}
+            how = _put_back(m, f)
+        except (RuntimeError, OSError) as e:
+            how = f"failed: {e}"
+        if how in out:
+            out[how].append(_rel(m, f))
+        else:
+            out.setdefault("left_alone", {})[_rel(m, f)] = how
+    return out
 
 
 @mcp.tool()
@@ -1498,7 +1615,7 @@ def delegate_permissions(add: list[str] | None = None, remove: list[str] | None 
         SETTINGS.write_text(json.dumps(d, indent=2) + "\n")
     if not (add or remove or check):
         return {"allow": allow, "settings": str(SETTINGS)}
-    # the Ep 3 session printed the whole 47-rule list ~20 times (~35k Claude tokens): only the change
+    # one session printed the whole 47-rule list ~20 times (~35k Claude tokens): only the change
     out = {"added": added, "removed": removed, "rules": len(allow)}
     if check:
         out["check"] = [c if c["missing"] else {"command": c["command"][:80], "allowed": True}
@@ -1659,18 +1776,7 @@ def selftest():
             "web": {"type": "http", "url": "https://x.test/mcp", "headers": {"A": "b"}}}}))
         assert _claude_mcp("loc", "/") == {"command": "srv", "args": ["--mcp"]}
         assert _claude_mcp("web", "/") == {"serverUrl": "https://x.test/mcp", "headers": {"A": "b"}}
-        # borrow for two jobs, release one: server stays; release the other: server and rules go
-        ja, jb = {**m5, "id": "t_ba", "top": None}, {**m5, "id": "t_bb", "top": None}
-        for j in (ja, jb):
-            (JOBS / j["id"]).mkdir(parents=True)
-            _borrow_mcp(j, ["loc"]); _save(j)
-        assert "loc" in json.loads(AGY_MCP.read_text())["mcpServers"]
-        assert "mcp(loc/*)" in json.loads(SETTINGS.read_text())["permissions"]["allow"]
-        _release_mcp(ja)
-        assert "loc" in json.loads(AGY_MCP.read_text())["mcpServers"]  # jb still uses it
-        _release_mcp(jb)
-        assert "loc" not in json.loads(AGY_MCP.read_text())["mcpServers"]
-        assert "mcp(loc/*)" not in json.loads(SETTINGS.read_text())["permissions"]["allow"]
+        _selftest_agy_home()
         p = delegate_permissions(add=["command(ls )", "command(ls )"], check=["ls -l", "rm x"])
         assert p["added"] == ["command(ls )"] and "allow" not in p, p
         assert p["check"][0] == {"command": "ls -l", "allowed": True} and p["check"][1]["missing"] == ["rm x"], p
@@ -1678,23 +1784,6 @@ def selftest():
         assert "allow" in delegate_permissions()
     finally:
         CLAUDE_JSON, AGY_MCP, SETTINGS = saved
-    # setup on a fake home: dry run touches nothing; --apply archives, empties, keeps rules; restore.sh undoes it
-    h = JOBS.parent / "home"
-    g = h / ".gemini/config"
-    (g / "skills/s1").mkdir(parents=True); (g / "skills/s1/SKILL.md").write_text("x")
-    (g / "rules").mkdir(); (g / "rules/core.md").write_text("rule")
-    (g / "mcp_config.json").write_text(json.dumps({"mcpServers": {"a": {"command": "a"}}}))
-    (g / "config.json").write_text(json.dumps({"plugins": {"p": {"enabled": True}}}))
-    r0 = setup_cli(home=h)
-    assert r0["dry_run"] and r0["mcp_servers"] == ["a"] and (g / "skills/s1").exists(), r0
-    r1 = setup_cli(apply=True, home=h)
-    arch = Path(r1["archive"])
-    assert not any((g / "skills").iterdir()) and (arch / ".gemini/config/skills/s1/SKILL.md").exists()
-    assert json.loads((g / "mcp_config.json").read_text()) == {"mcpServers": {}}
-    assert (g / "rules/core.md").exists() and not json.loads((g / "config.json").read_text())["plugins"]["p"]["enabled"]
-    assert "command(git diff)" in json.loads((h / ".gemini/antigravity-cli/settings.json").read_text())["permissions"]["allow"]
-    subprocess.run(["bash", str(arch / "restore.sh")], check=True, capture_output=True)
-    assert (g / "skills/s1/SKILL.md").exists() and "a" in json.loads((g / "mcp_config.json").read_text())["mcpServers"]
     shutil.rmtree(JOBS.parent)
     allow = ["command(grep )", "command(regex:npm run (build|lint))", "command(python3 b.py --only=g)"]
     c = {x["command"]: x["allowed"] for x in _check_rules(
@@ -1722,6 +1811,48 @@ def selftest():
     m = _map()
     assert all(isinstance(v, int) for f in m["families"].values() for v in f["scores"].values())
     print("selftest ok")
+
+
+def _selftest_agy_home():
+    """The home an agy job gets: bare or the user's setup, lent servers added, the user's files untouched."""
+    global AGY_MCP, SETTINGS
+    saved, was = (AGY_MCP, SETTINGS), os.environ.get("HOME")
+    with tempfile.TemporaryDirectory() as d:
+        h = Path(d) / "h"
+        for f, t in {".gitconfig": "g", ".agents/skills/s/SKILL.md": "x", ".gemini/GEMINI.md": "r", ".gemini/skills/s/SKILL.md": "x",
+                     ".gemini/config/rules/a.md": "r", ".gemini/config/skills/s/SKILL.md": "x", ".gemini/config/hooks.json": "{}",
+                     ".gemini/config/mcp_config.json": '{"mcpServers": {"mine": {"command": "m"}}}',
+                     ".gemini/antigravity-cli/settings.json": '{"permissions": {"allow": ["command(make)"], "deny": ["command(rm)"]}}',
+                     ".gemini/antigravity-cli/conversations/c.db": "c", ".gemini/antigravity-cli/skills/s/SKILL.md": "x"}.items():
+            (h / f).parent.mkdir(parents=True, exist_ok=True); (h / f).write_text(t)
+        tree = lambda: {str(p): p.read_bytes() for p in h.rglob("*") if p.is_file()}
+        before = tree()
+        os.environ["HOME"] = str(h)
+        AGY_MCP, SETTINGS = h / ".gemini/config/mcp_config.json", h / ".gemini/antigravity-cli/settings.json"
+        try:
+            job = lambda i, **k: {"id": i, "top": None, "cwd": "/", **k}
+            assert _agy_home(job("h0", config="user", mcp=[])) is None  # nothing to change: the real home
+            b, mcp = _agy_home(job("h1", config="bare", mcp=["loc/tool"])), ".gemini/config/mcp_config.json"
+            assert {str(p.relative_to(b)) for p in b.glob(".*")} == {".gitconfig", ".gemini"}
+            assert {p.name for p in (b / ".gemini/config").iterdir()} == {"rules", "mcp_config.json"}
+            assert {p.name for p in (b / ".gemini").iterdir()} == {"GEMINI.md", "config", "antigravity-cli"}
+            assert {p.name for p in (b / ".gemini/antigravity-cli").iterdir()} == {"settings.json", "conversations"}
+            assert list(json.loads((b / mcp).read_text())["mcpServers"]) == ["loc"] and (b / mcp).stat().st_mode & 0o77 == 0
+            s = b / ".gemini/antigravity-cli/settings.json"
+            s.unlink(); s.write_text("stale copy")
+            _agy_home(job("h1", config="bare", mcp=[]))  # a resume: same home, current settings, nothing lent now
+            assert s.is_symlink() and json.loads((b / mcp).read_text()) == {"mcpServers": {}}
+            u = _agy_home(job("h2", config="user", mcp=["loc"]))
+            assert (u / ".agents/skills/s/SKILL.md").exists() and (u / ".gemini/config/hooks.json").exists()
+            assert set(json.loads((u / mcp).read_text())["mcpServers"]) == {"mine", "loc"}
+            p = _agy_permissions(job("h1", mcp=["loc/tool", "web"]))["permissions"]
+            assert p["deny"] == ["command(rm)"] and p["allow"][0] == "command(make)" and p["allow"][-2:] == ["mcp(loc/tool)", "mcp(web/*)"], p
+            assert "command(git diff)" in p["allow"]
+            shutil.rmtree(b); shutil.rmtree(u)
+            assert tree() == before  # nothing of the user's was edited, or deleted with the job
+        finally:
+            AGY_MCP, SETTINGS = saved
+            os.environ.pop("HOME") if was is None else os.environ.update(HOME=was)
 
 
 def _selftest_workers():
@@ -1774,6 +1905,7 @@ def _selftest_workers():
     a, _ = workers.argv(W["codex"], "P", "gpt-x", "low", "T", network=True)
     assert a[1:3] == ["exec", "resume"] and a[a.index("-m") + 1] == "gpt-x" and a[-2:] == ["T", "-"], a
     assert 'model_reasoning_effort="low"' in a and "sandbox_workspace_write.network_access=true" in a, a
+    assert "--safe-mode" in workers.argv(W["claude"], "P", bare=True)[0] and "--safe-mode" not in workers.argv(W["claude"], "P")[0]
     a, _ = workers.argv(W["claude"], "P", "haiku", commands=["pytest -q", "echo a, b"])
     assert a[-3:] == ["--allowedTools", "Bash(pytest -q)", "Bash(echo a, b)"], a
     a, stdin = workers.argv({"start": ["x", "-p", "{prompt}"]}, "use {model}", "m")
@@ -1830,6 +1962,38 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":'$(( $# * 10 ))',"outpu
             delegate_resume(j["job"], "Do without it.")
             v = finish(j["job"])
             assert v["clean"] and "denied" not in v, v  # round 2 got past it
+            # edits git cannot see: flagged, and never deleted; a file the worker created is
+            (repo / ".gitignore").write_text("*.cfg\ndeps/\n"); (repo / "my.cfg").write_text("mine\n")
+            (repo / "deps").mkdir(); (repo / "deps/x").write_text("mine\n"); (d / "out.txt").write_text("mine\n")
+            (repo / "run.sh").write_text("old\n"); (repo / "run.sh").chmod(0o755)
+            subprocess.run(["git", "init", "-q", str(repo / "sub")], check=True); (repo / "sub/s").write_text("mine\n")
+            subprocess.run(["git", "-C", str(repo / "sub"), "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q",
+                            "--allow-empty", "-m", "x"], check=True)
+            touched = ["my.cfg", "deps/x", "../out.txt", "sub/s", "new.py", "new.cfg", "run.sh"]
+            (d / "workers.json").write_text(json.dumps({**json.loads((d / "workers.json").read_text()), "wild": {
+                "format": "codex", "start": ["bash", "-c", "for f in " + " ".join(touched) + """; do echo w > $f; echo '{"type":
+                "item.completed","item":{"type":"file_change","status":"completed","changes":[{"path":"'$f'"}]}}' | tr -d '\\n'; echo; done
+                rm run.sh"""]}}))
+            j = go(backend="wild", model="default")
+            v = finish(j["job"])
+            assert not v["clean"] and set(touched) - {"../out.txt"} <= set(v["out_of_scope"]) and str(d / "out.txt") in v["out_of_scope"], v
+            subprocess.run(["git", "-C", str(repo), "gc", "-q", "--prune=now"], check=True)  # the snapshot survives it
+            r = delegate_discard(j["job"])
+            assert sorted(r["removed"]) == ["new.cfg", "new.py"] and r["restored"] == ["run.sh"], r
+            assert set(r["left_alone"]) == {"my.cfg", "deps/x", "sub/s", str(d / "out.txt")}, r
+            assert all((repo / f).exists() for f in ("my.cfg", "deps/x", "sub/s", "../out.txt")), r
+            assert (repo / "run.sh").read_text() == "old\n" and os.access(repo / "run.sh", os.X_OK)
+            m = _load(j["job"]); m["created"] -= (KEEP_DAYS + 1) * 86400; _save(m)
+            go(backend="plain", model="default")
+            assert j["job"] not in _git(repo, "for-each-ref").decode()  # an old job's ref is dropped
+            m["base"] = "0" * 40; _save(m)
+            assert "snapshot is gone" in delegate_discard(j["job"])["error"]
+            shutil.rmtree(repo / "sub"); (repo / "a.py").write_text("old\n")
+            assert "job" in go(lend=None)  # no skill is needed by default
+            ok = lambda pat, path: _allowed({"allowed": [pat]}, path)
+            assert ok("/r/src/*.py", "/r/src/a.py") and not ok("/r/src/*.py", "/r/src/deep/a.py")
+            assert ok("/r/**/*.py", "/r/a.py") and ok("/r/**/*.py", "/r/x/y/a.py") and ok("/r/[!b].py", "/r/a.py")
+            assert ok("/r/app/[id]", "/r/app/[id]/page.ts") and not ok("/r/[z-a]", "/r/q") and ok("/r/s", "/r/s/t")
             v = finish(go("CRASH", model="default")["job"])
             assert v["state"] == "failed" and "code 3" in v["worker_error"] and v["stderr"] == "boom" and not v["clean"], v
             v = finish(go(backend="dies", model="default")["job"])
@@ -1843,6 +2007,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":'$(( $# * 10 ))',"outpu
             assert "files" in delegate_discard(j["job"])["error"] and "no fix-up" in delegate_resume(j["job"], "x")["error"]
             assert delegate_discard(j["job"], files=["a.py"])["restored"] == ["a.py"]
             assert "not installed" in go(backend="gone")["error"] and "must be one of" in go(backend="nope")["error"]
+            assert "no bare mode" in go(config="bare")["error"] and "'bare' or 'user'" in go(config="x")["error"]
             assert "checks" in go(checks=None)["error"] and "agy only" in go(mcp=["x"])["error"]
             assert "tier" in go(model=None)["error"]
             os.environ["DELEGATE_HOST"] = "codex"
@@ -1993,91 +2158,6 @@ def wait_cli(job, max_s=7200):
     print(json.dumps(_verdict(job), indent=1))
 
 
-BASELINE = ["command(ls)", "command(cat )", "command(head )", "command(tail )", "command(wc )",
-            "command(grep )", "command(rg )", "command(git status)", "command(git diff)",
-            "command(git log)", "command(git show)"]  # read-only; models explore with these even when told not to
-
-RESTORE_SH = """#!/bin/bash
-# Put every archived item back where it came from (MANIFEST.tsv). Refuses to overwrite a non-empty folder.
-set -euo pipefail
-cd "$(dirname "$0")"
-tail -n +2 MANIFEST.tsv | while IFS=$'\\t' read -r archived original; do
-  if [ -f "$archived" ]; then cp "$archived" "$original"; echo "restored $original"; continue; fi
-  if [ -e "$original" ] && [ -n "$(ls -A "$original" 2>/dev/null)" ]; then echo "SKIP (exists, not empty): $original"; continue; fi
-  rmdir "$original" 2>/dev/null || true; mv "$archived" "$original"; echo "restored $original"
-done
-"""
-
-
-def setup_cli(apply=False, home=None, repo=None):
-    """`server.py setup [--apply] [repo]`: make agy bare for agy-worker. Archives agy's own MCP
-    servers, skills, plugins and agents (global, shared with the Antigravity app and IDE) to
-    ~/Documents/agy-config-archive-<date>/ with a manifest and restore.sh, keeps the user's rules,
-    adds the read-only baseline to the allow-list, and reports agy config a repo exposes. Dry run
-    unless --apply. Returns the report."""
-    home = Path(home or Path.home())
-    G, C = home / ".gemini/config", home / ".gemini/antigravity-cli"
-    tools = {t: shutil.which(t) or (str(home / ".local/bin" / t) if (home / ".local/bin" / t).exists() else None)
-             for t in ("agy", "uv", "git")}
-    full = lambda p: p.exists() and (p.is_file() or any(p.iterdir()))
-    folders = [p for p in (G / "skills", G / "plugins", G / "agents", C / "mcp", C / "plugin_data", C / "skills",
-                           C / "plugins", home / ".agents/skills", home / ".agents/agents") if full(p)]
-    mcp_cfg = json.loads((G / "mcp_config.json").read_text()) if (G / "mcp_config.json").exists() else {}
-    servers = list((mcp_cfg.get("mcpServers") or {}).keys())
-    cfg_p = G / "config.json"
-    plugins_on = [k for k, v in (json.loads(cfg_p.read_text()).get("plugins") or {}).items()
-                  if v.get("enabled")] if cfg_p.exists() else []
-    settings = home / ".gemini/antigravity-cli/settings.json"
-    allow = (json.loads(settings.read_text()).get("permissions") or {}).get("allow", []) if settings.exists() else []
-    missing = [r for r in BASELINE if r not in allow]
-    rep_ = {"dry_run": not apply, "tools": tools, "mcp_servers": servers, "plugins_enabled": plugins_on,
-            "folders": [str(p) for p in folders], "kept_rules": [str(p) for p in sorted((G / "rules").glob("*.md"))],
-            "baseline_rules_to_add": missing,
-            "repo_agy_config": _repo_agy_config(repo) if repo else None}
-    if not apply:
-        return rep_
-    stamp = time.strftime("%Y-%m-%d")
-    arch = home / "Documents" / f"agy-config-archive-{stamp}"
-    n = 1
-    while arch.exists():
-        n += 1
-        arch = home / "Documents" / f"agy-config-archive-{stamp}-{n}"
-    arch.mkdir(parents=True)
-    rows = []
-    def keep(src):
-        dst = arch / src.relative_to(home)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        return dst
-    for f in (G / "mcp_config.json", cfg_p):
-        if f.exists():
-            shutil.copy2(f, keep(f)); rows.append((keep(f), f))
-    if servers:
-        (G / "mcp_config.json").write_text('{\n  "mcpServers": {}\n}\n')
-    if plugins_on:
-        d = json.loads(cfg_p.read_text())
-        for v in d["plugins"].values():
-            v["enabled"] = False
-        cfg_p.write_text(json.dumps(d, indent=2))
-    for p in folders:
-        dst = keep(p)
-        shutil.move(str(p), str(dst)); rows.append((dst, p))
-        p.mkdir(exist_ok=True)  # agy expects the folder; leave it empty
-    (arch / "MANIFEST.tsv").write_text("archived\toriginal\n" + "".join(f"{a}\t{o}\n" for a, o in rows))
-    (arch / "restore.sh").write_text(RESTORE_SH)
-    (arch / "restore.sh").chmod(0o755)
-    (arch / "README.md").write_text(
-        "# agy config archive\n\nMoved here by `agy-worker setup` so agy runs bare: the orchestrating Claude "
-        "session lends skills and MCP servers per job. These folders are shared with the Antigravity app and "
-        "IDE. Rules were kept. Restore everything with `bash restore.sh`.\n")
-    if missing:
-        d = json.loads(settings.read_text()) if settings.exists() else {}
-        d.setdefault("permissions", {}).setdefault("allow", []).extend(missing)
-        settings.parent.mkdir(parents=True, exist_ok=True)
-        settings.write_text(json.dumps(d, indent=2) + "\n")
-    rep_.update(dry_run=False, archive=str(arch))
-    return rep_
-
-
 def watch_cli(job=None):
     """`server.py watch [job]`: follow a job live for a human. A header panel, one line per finished
     tool step (icon, time into the run, target), a spinner on the step in progress, then a summary
@@ -2156,16 +2236,16 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["usage"]:
         print(json.dumps(delegate_usage(), indent=1))
     elif sys.argv[1:] == ["workers"]:
-        print(json.dumps(delegate_workers()["workers"], indent=1))
+        w = delegate_workers()
+        if "workers" in w:  # no MCP client here, so no host to ask
+            w = w["workers"]
+            w["subagent"]["available"] = "only when Claude Code is the host"
+        print(json.dumps(w, indent=1))
     elif sys.argv[1:2] == ["watch"]:
         try:
             watch_cli(sys.argv[2] if len(sys.argv) > 2 else None)
         except KeyboardInterrupt:
             pass
-    elif sys.argv[1:2] == ["setup"]:
-        args = sys.argv[2:]
-        print(json.dumps(setup_cli(apply="--apply" in args,
-                                   repo=next((a for a in args if not a.startswith("--")), None)), indent=1))
     elif sys.argv[1:2] == ["wait"]:
         wait_cli(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 7200)
     else:

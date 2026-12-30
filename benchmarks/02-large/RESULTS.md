@@ -3,7 +3,7 @@
 > **Note (2026-10-20):** this run had agy's own global config loaded into every job (7 MCP servers, 7 skills, 22 plugins, agents, rules), which roughly doubled agy's fixed cost per turn (16k vs 7k tokens bare) and can cause stray, denied MCP calls. Claude-side numbers are unaffected by it; agy-side numbers are an upper bound. See `../03-lean/RESULTS.md`.
 
 
-Run on 2026-10-19 under `~/agy-bench/large/`, one task × two arms, n=1, no reruns. Plan: `../PLAN-large.md`.
+Run on 2026-10-19 under `~/agy-bench/large/`, one task × two arms, n=1, no reruns. Plan: `PLAN.md`.
 
 ## Method
 - **Fixture.** `gen_fixture.py` (stdlib, `random.Random(42)`) builds `seed/`: 40 handler modules (107 functions, 59 registrations, 2–4 `log()` calls each), 40 test files, 4 core files and 82 tests, about 2.8k lines. It also writes the hidden ground truth to `checks/types.json` and `checks/expected.json`, outside the repo.

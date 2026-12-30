@@ -1,7 +1,7 @@
 # Benchmark 3 (attempt 2): the v0.3.0 verdict loop
 
 agy-worker 0.3.0 confirmed latest (source HEAD cff9d46, installed and connected); agy 1.4.3.
-Attempt 1 was abandoned when both orchestrators were stopped externally: see RESULTS-attempt1-abandoned.md.
+Attempt 1 was abandoned when both orchestrators were stopped externally; no results were kept.
 
 
 > **⚠️ Polluted run — read this first (added 2026-10-20).** This benchmark ran with agy's own global
@@ -19,7 +19,7 @@ Attempt 1 was abandoned when both orchestrators were stopped externally: see RES
 - Between Arm A and old Arm B → the loop helps but the baseline dominates; next step is the lean headless orchestrator.
 - ≥ old Arm B → the turn count was not the cost; investigate before building more.
 
-Date 2026-10-20. Two runs, n=1, no reruns. Baselines: ../RESULTS.md (benchmark 1) and ../large/RESULTS-large.md (benchmark 2).
+Date 2026-10-20. Two runs, n=1, no reruns. Baselines: ../01-small/RESULTS.md (benchmark 1) and ../02-large/RESULTS.md (benchmark 2).
 
 ## Method
 - Fixtures copied from the agy-worker repo's `benchmarks/` (large generator + hidden checks, small T2 seed + checks). Large seed regenerated and confirmed 2/6 unmigrated; small seed fails its hidden checks unmigrated. Each run is a fresh `cp -r seed` with `git init` and a base commit.
@@ -55,7 +55,7 @@ agy quota (both runs together): Gemini 5-hour 98% → 95%, weekly 46% → 45%. F
 
 ## Deviations
 1. `agy_permissions` in 0.3.0 has no `check=` argument; allowed state was confirmed from the returned list.
-2. Attempt 1 was abandoned (both orchestrators stopped externally, agy jobs cancelled); this is the fresh attempt, see RESULTS-attempt1-abandoned.md. No results were carried over.
+2. Attempt 1 was abandoned (both orchestrators stopped externally, agy jobs cancelled); this is the fresh attempt. No results were carried over.
 3. The orchestrators were told to take the already-granted allow-list rule as given and not call `agy_permissions`.
 4. Tool-use counts come from the harness; each orchestrator self-reported one fewer (it did not count the final report call).
 5. The large run was left unfinished after 2 agy rounds, per the skill, and was not retried (no reruns).

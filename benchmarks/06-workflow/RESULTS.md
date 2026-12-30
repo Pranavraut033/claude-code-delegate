@@ -8,7 +8,7 @@ Plan and decision rule: `PLAN.md`. Token counts per worker: `raw.txt`.
 | D delegate loop | 3 Haiku + 1 Sonnet, `delegate:worker` | 6/6, 5/5 | 28/30, 28/30 | clean | 464k | $0.115 | 31 s |
 | W tiered script | 3 Haiku + 1 Sonnet, default agent | 6/6, 5/5 | 28/30, 29/30 | clean | 1,383k | $0.247 | 44 s |
 | U ultracode default | 4 Opus + 1 Opus verifier | 6/6, 5/5 | 28/30, 29/30 | clean | 1,326k | $1.822 | 47 s |
-| **H delegate + script** | 3 Haiku + 1 Sonnet, `delegate:worker` | 6/6, 5/5 | 28/30, 27/30 | clean | 522k | $0.115 | 56 s |
+| **H delegate + script** | 3 Haiku + 1 Sonnet, `delegate:worker` | 6/6, 5/5 | 28/30, 27/30 | clean | 522k | $0.115 | 155 s |
 
 Cost = list price (5-minute cache writes), workers only. All arms missed the same two ticket categories (01, 12), both arguable.
 No arm needed a fix-up.
@@ -56,4 +56,5 @@ c4 21,659 / 43,216 / 4,355. Gemini quota: 5-hour 100% to 98%, weekly 38% to 37% 
 - agy moved all worker tokens off Claude at equal quality and speed. Orchestration stays on Claude either way.
 - **`tokens` in verdicts and the scoreboard is not comparable across backends:** agy's total leaves out cache reads, Claude's includes them.
   agy's verdicts said 118,658 in all here; on Claude's counting it is 378,482. Fixed in v0.15.1.
-- n = 1, an easy job. agy had one MCP server enabled (`deploybeats-render`), so it was not fully bare. c1 to c4 had 5 allow-list rules, removed after.
+- Correction (2026-12-30): arm H's wall time was listed as 56 s; `raw.txt` has 155 s.
+- n = 1, an easy job. agy had one MCP server enabled (unrelated to the job), so it was not fully bare. c1 to c4 had 5 allow-list rules, removed after.

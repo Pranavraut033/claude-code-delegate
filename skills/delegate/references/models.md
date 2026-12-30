@@ -8,7 +8,7 @@ disagree, the observation wins and both are written down.
 **Adding a model:** run `agy models`; give agy a research job (Argon, `network=True`,
 `read_url` rules for ai.google.dev, antigravity.google, deepmind.google, blog.google) asking
 for the same headings; spot-check 2–3 load-bearing claims yourself with curl; then add a
-section here and a row to the timing table. Append to the changelog at the bottom.
+section here and a row to the timing table.
 
 ---
 
@@ -25,21 +25,21 @@ section here and a row to the timing table. Append to the changelog at the botto
   whole job, and resuming that conversation wedged once (0 tool calls, ~40k output tokens).
 - **agy updates itself and renames tools.** 1.4.3 (2026-10-20) calls its file tools `read_file` /
   `write_file` with a `Path` parameter; 1.4.2 used `view_file` / `write_to_file` / `replace_file_content`
-  with `TargetFile` / `AbsolutePath`. agy-worker treats any write/edit/replace tool as an edit
+  with `TargetFile` / `AbsolutePath`. delegate treats any write/edit/replace tool as an edit
   (v0.3.0); before that, edits went invisible and every change looked "not from agy".
 - **agy's own config pollutes every job.** It loads every MCP server, skill, plugin, agent and rule in
   `~/.gemini/config` (shared with the app/IDE) and the workspace's `GEMINI.md`/`AGENTS.md`/`.agents/`. Trivial
   turn: 16,113 tokens loaded vs 7,169 bare (flash-low, 2026-10-20). It also calls those MCP tools, which headless
   mode denies (`mcp(server/tool)` rules). `--add-dir` does not isolate a repo's agy files; outside the
-  workspace, file reads are denied. → run bare (`agy-setup`) and lend per job.
-- **Live sessions (agy-worker ≥ 0.2.0):** `--input-format stream-json --output-format stream-json`,
+  workspace, file reads are denied. → jobs run bare by default (`config="bare"`); lend per job.
+- **Live sessions:** `--input-format stream-json --output-format stream-json`,
   one stdin line per message: `{"event": "user", "message": {"content": "…"}}` (a missing
   `event` field kills the session). Measured 2026-10-20 (flash-low): first turn 9 s incl. ~4 s
   start-up, later trivial turns 2–3 s; a real follow-up edit 14 s vs 27 s cold. **A denial ends only
   that turn; the session keeps working.** Rules are read at startup only: granting mid-session
   does not apply, but restarting with `--conversation <id>` does, context kept (11.5 s).
   `usage`, `duration_seconds` and `denied_actions` in each `result` are cumulative per session.
-- **Baseline read-only allow-list** (kept in settings; models explore with these even when told
+- **Baseline read-only allow-list** (passed to every job; models explore with these even when told
   not to): `ls`, `cat `, `head `, `tail `, `wc `, `grep `, `rg `, `git status`, `git diff`,
   `git log`, `git show`. Never a bare interpreter (`python3`), `rm`, `sleep`, `curl`, push.
 - **Rules files** agy loads on its own: `~/.gemini/GEMINI.md|AGENTS.md`, workspace
@@ -47,8 +47,8 @@ section here and a row to the timing table. Append to the changelog at the botto
   `trigger`, else silently dropped), plus any on the path of a file it touches. A repo's
   rules can contradict your brief — check for them when a job ignores an instruction.
 - **Briefs must be complete:** headless agy cannot ask; subagent questions are auto-skipped.
-- `--print-timeout` default 5 min; agy-worker passes `timeout_s` (default 900 s).
-- **Quota is visible for free:** `agy -p "/usage"` (agy-worker: `delegate_usage()`) is answered
+- `--print-timeout` default 5 min; delegate passes `timeout_s` (default 3600 s).
+- **Quota is visible for free:** `agy -p "/usage"` (`delegate_usage()`) is answered
   by the CLI without a model call. Pools seen 2026-10-19 (Pro plan): "Gemini Models" 5-hour +
   weekly, "Claude and GPT models" 5-hour + weekly, "Gemini 4 Argon" weekly only. Piped output
   is TSV with UTC reset times. Whether Argon also drains the Gemini pools is unmeasured —
@@ -189,34 +189,3 @@ Don't spend it on packages Flash can do — the weekly quota is limited.
 | 2026-10-20 | flash-medium | bench 4, bare: CSV feature from a spec | 153 s | 118k tokens | clean, 6/6 |
 | 2026-10-20 | flash-medium | bench 4, bare: 40-file migration + type hints | 1,350 s | 652k tokens, 5-h quota −5 % | clean, 6/6 (state read failed on a final 503) |
 | 2026-10-20 | flash-medium | bench 4, bare: 30-ticket triage, 2 rounds | 302 s | 220k tokens | round 1 wrote nothing (guard wording); 4/4 after fix-up |
-
-## Changelog
-
-- 2026-10-19: created — gemini-3.8-flash, gemini-4-argon; shared headless facts; 7 timing rows.
-- 2026-10-19: recipes reframed for multi-task work packages (skill now briefs packages, not single edits); server default timeout 3600 s, stall 300 s.
-- 2026-10-19: quota visibility — `delegate_usage()` tool, `quota_low` on delegate_start, skill budgets Argon by % left; record quota drop per notable job (baseline: Gemini weekly 59%, Argon weekly 31%).
-- 2026-10-20: 12 rows from three real project sessions (22 jobs). Patterns: denials ended 8 of 22 jobs, almost all improvised variants of allowed commands (`python3 -c`, pipes, an extra flag); agy cannot judge visual output; one 56-min thrash on a single defect. → v0.1.5 guard (exact commands, no pipes, foreground only, 2 attempts per defect, never "verified" for visuals), `delegate_permissions(check=…)`, denied command named in status, per-job quota drop.
-- 2026-10-20: live sessions (agy-worker 0.2.0): stream-json input, follow-ups without cold start, a denial ends only the turn, restart-on-conversation applies new rules; 4 timing rows.
-- 2026-10-20: agy 1.4.3 renamed its file tools (write_file/Path); edit detection made name-tolerant. v0.3.0 server-run checks: one verdict per round (live test: flash-low, 17 s, checks caught the deliberately failing one).
-- 2026-10-20: bare agy (7.2k vs 16.1k tokens per trivial turn); v0.4.0 per-job lend/mcp, agy-setup, verdict checks on every finished round; agy 1.4.3 also uses `edit_file`.
-- 2026-10-20: benchmark 4 (bare, v0.4.1): 3 timing rows; bare baseline 7,075 tokens. v0.4.2 guard: a folder in allowed_files covers new files (agy had read it as a file list), named check lines may contain a pipe, agy 1.4.3 has a built-in research subagent (`invoke_subagent`); one call read 30 tickets for ~13k Gemini tokens (not in the verdict). v0.4.3 allows it for read-only research only.
-- 2026-10-20: v0.5.0 hand-off mode: `handoff=True` closes agy's stdin after the first message — agy finished the turn and exited (live test, flash-low, 24 s, 2 checks clean). Verdict gained `sample` (one changed file's diff, ≤1,500 chars). agy is opt-in.
-- 2026-10-20: benchmark 5 (hand-off, v0.5.0): flash-medium hid a migration script in `__init__.py` and ran it via the allowed `python3 -m unittest` (78 files in one pass); research subagents only grep. v0.5.1: `unattributed` edits fail `clean`; guard forbids code for an allowed command to run. agy also tried `manage_subagents`/`schedule` tools.
-- 2026-10-21: v0.5.2: `/agy` sets the session's agy policy (decide per job, hand-off by default); `/agy --usage [folder]` also keeps AGY-LOG.md (owner meter, per-job rows, friction lines).
-- 2026-10-21: v0.5.3 from the Ep 3 multi-job session (8 jobs, 5.9M agy tokens): a declined `delegate_start` still ran (the desktop app sent the call before the user declined) → skill checks `delegate_status()` after a rejected start; `delegate_permissions` replies compactly on add/remove/check (~35k Claude tokens of full-list output in that session); `outputs=[…]` keeps generated files out of `unattributed`/out of scope; `report` keeps only agy's final per-task block (6.3k → 1.1k chars on a render job) with relative paths.
-- 2026-10-21: v0.5.4: guard rule "stay on the task" — Gemini side-tracks (a failed `veo_next.py` led agy to compare queue schemas across episodes instead of reading `PROMPTS.md`): read only what the task names, shortest path when a command fails, odd findings get one report line. The same rule is in the owner's `~/.gemini/config/rules/core.md`.
-- 2026-10-21: v0.6.0 — plugin renamed **delegate**; Claude Code subagent workers (Haiku/Sonnet) are the default backend, agy is `backend="agy"`. Claude model notes live in `orchestration.md` §3; this file stays agy-only. Spike: a general-purpose Haiku subagent wrote 55k cache tokens at spawn here (the `worker` agent omits CLAUDE.md).
-- 2026-10-21: v0.6.2 — guard hook bug from real use: Claude Code strips a leading `cd <session folder> &&` before PreToolUse hooks see a Bash command (2.1.306), so 0.6.1's `cd <cwd> && <cmd>` list never matched and workers were denied every command. The hook now compares commands without their leading cd (a bare one only when the shell is in the job's folder) and parses reads with shlex (quoted `\|`, `;`-joined reads pass; redirects, `$(…)` and non-read commands still fail).
-- 2026-10-22: v0.7.0 — owner dropped the permission gate for Claude subagent workers: no PreToolUse hook, no guard.json. Workers run under the session's permissions; the verdict still reports out_of_scope, unattributed and protected_changed (hashes), and any of them makes `clean` false.
-- 2026-11-16: v0.8.0 — Opus subagent workers for creative clusters (prose, copy, naming, content); the skill asks the user once per session before the first Opus dispatch. The server rejects subagent models other than haiku/sonnet/opus.
-- 2026-11-17: v0.9.0 — agy models are read from `agy models` at runtime; `model` accepts a family name (newest version, medium) and a dropped slug resolves to the newest of its family. Default agy worker: newest Hydrogen, else Flash. Added gemini-4-hydrogen (unmeasured).
-- 2026-11-17: v0.10.0 — `delegate_scoreboard` (per-model record from stored verdicts; 236 verdicts at launch) and `delegate_rate` (1–5 quality rating, Opus/Fable orchestrators only). At launch, first-round pass: Argon-medium 0.94 (32 jobs), Flash-high 0.90 (10), Haiku 0.85 (20), Sonnet 0.79 (125); Hydrogen 4 jobs, too thin. Verdicts now list files an overlapping job in the repo owns under `sibling` instead of `out_of_scope` (104 of 116 out-of-scope verdicts had a sibling job; replayed: first-round clean 66 → 97 of 200).
-- 2026-11-17: v0.11.0 — agy jobs need `checks` (`[]` to opt out): 9 of 32 Argon jobs had none. Protected files a parallel job owns go to `sibling`. Audit of the 6 historical `protected_changed` (all Sonnet): none were worker edits (workers only read or ran the checkers); 2 were a sibling job's files, 4 were checkers changed mid-run outside the worker.
-- 2026-12-18: v0.12.0 — Opus consent moves to the server: the orchestrator tiers creative clusters `opus` unprompted; the first `model="opus"` start returns `ask_user`, `opus_ok` records the answer for the session (per server process), and a no runs those clusters on Sonnet.
-- 2026-12-19: v0.13.0 — agy now lists Helium, Neon, Carbon, Hydrogen (no Flash/Argon; Helium slugs have no version). Added `server/models.json` (per-effort Artificial Analysis scores and prices; Claude tiers' scores) and tier names as `model` for agy jobs: the cheapest agy model at least as smart as the tier at high effort. `delegate_usage` reports each tier's pick and `unmapped` families.
-- 2026-12-19: v0.14.0 — Opus/Fable plans, a fresh Sonnet session manages the dispatch loop when it is long (3+ clusters, agy/long job, or a session past ~100k tokens; SKILL.md §2b, §8) and the planner reviews and rates. Verdicts record `orchestrator_model`; `delegate_scoreboard().orchestrators` shows average calls per job by orchestrator model, to check the saving. The plan is files: `spec.json` + `cN.brief.md`, and `delegate_start(spec=…, cluster=…)` reads them, so briefs cannot drift between planner, manager and worker; clusters with no mechanical check are still delegated and marked `planner review`. Not yet run live.
-- 2026-12-19: v0.14.1 — `delegate_start` requires `model`; no silent haiku default, so every cluster's tier is a decision. The allowed subagent models are listed in `server/models.json` (`subagent_models`, `premium`), so a new Claude tier is one edit there; `fable` is allowed now and needs the same once-per-session OK as opus.
-- 2026-12-21: v0.15.0 — benchmark 6 (delegate vs Workflow scripts): equal quality; Claude clusters now run from one Workflow script with `agentType: 'delegate:worker'` and a pinned model (SKILL.md §3), and the Sonnet manager is for agy/long loops only. Fixed: verdicts hung at `running` because newer Claude Code writes lines ahead of the prompt in a worker's transcript; transcripts of a Workflow script's agents are found too.
-- 2026-12-21: v0.15.1 — agy `tokens` now include cache reads, as Claude totals always did (scoreboard history recomputed from the event logs), so older agy token figures in this file are not comparable. Fixed: `delegate_usage` crashed when a quota pool was untouched (blank reset time). Same benchmark 6 job on Helium medium: equal quality and speed to Haiku/Sonnet workers, 0 Claude worker tokens.
-- 2026-12-30: v0.16.0 — CLI workers (codex, claude, opencode, own ones in workers.json) and any MCP client as the planner;
-  verdict fields `agy_error` and `not_from_agy_edits` are now `worker_error` and `not_from_worker_edits`.

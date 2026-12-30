@@ -1,16 +1,16 @@
 # Orchestration efficiency — what the evidence says, and what we measured
 
 Distilled from a research pass on 2026-10-21 (sources at the bottom) next to our own data: benchmarks 1–5
-(`benchmarks/`) and a real 8-job session log (Ep 3). Prices are list prices on that date; plan quotas are not
+(`benchmarks/`) and a real 8-job session log. Prices are list prices on that date; plan quotas are not
 published, so treat dollar figures as relative sizes. Re-check anything marked *unverified* before relying on it.
 
 ## 1. Where the cost is
 
 | Claim | Evidence | Our number |
 |---|---|---|
-| Each orchestrator call re-sends the whole context; cache reads are cheap per token but the context keeps growing | Claude Code prompt-caching and costs docs [1][2] | Ep 3 session: 208 calls, context reached ~540k, ~315k cached tokens re-read per call |
+| Each orchestrator call re-sends the whole context; cache reads are cheap per token but the context keeps growing | Claude Code prompt-caching and costs docs [1][2] | 8-job session: 208 calls, context reached ~540k, ~315k cached tokens re-read per call |
 | One orchestrator call can cost more than a whole cheap worker job | Pricing [3]: Sonnet 5.5 cache read $0.10/M → 315k ≈ $0.032; Opus 5.5 ≈ $0.063 | Haiku 5.5 worker job (illustrative: 25k spawn, 15 turns ~45k context, 8k out) ≈ $0.02; same on Sonnet ≈ $0.32 |
-| So the metric is orchestrator calls per job | Inference from the two rows above | 13–34 calls per job in Ep 3; ~3 calls in hand-off benchmark runs |
+| So the metric is orchestrator calls per job | Inference from the two rows above | 13–34 calls per job in that session; ~3 calls in hand-off benchmark runs |
 | Multi-agent systems use ~15× the tokens of chat (agents ~4×); they pay off for parallel, independent work; most coding is a poor fit | Anthropic multi-agent research system [4] | agy per fresh run: 0.99–1.21× Claude tokens of doing it alone, same quality, 10–35× slower |
 | Delegation saves when the worker absorbs reading/tool output the orchestrator would otherwise carry | Context-engineering post (subagents return 1–2k tokens) [5]; subagents post: skip for small or sequential tasks, use for 10+ files or 3+ independent pieces [6] | Inside a set-up session a hand-off job added 0.15–0.67× the new tokens of doing it directly (n = 1) |
 | Plan/edit split helps when the planner is strong | Aider architect/editor: o1-preview + cheaper editor 85.0% vs 79.7% alone (2024, no cost data) [7]; Cognition: keep writes single-threaded, verifier sees only the diff [8] | — |
@@ -76,7 +76,7 @@ published, so treat dollar figures as relative sizes. Re-check anything marked *
   tests drives hacking to ~0 but hurts real performance; strict prompting is mixed (93%→1% on LiveCodeBench,
   66%→54% on SWE-bench); Anthropic models "mostly modified test files directly" [17].
 - **Ours:** agy hid a migration script in `__init__.py` and ran it through the allowed test runner (benchmark
-  5); side-tracking into unrelated files and diagnosing a failing tool instead of taking the shortest path (Ep 3);
+  5); side-tracking into unrelated files and diagnosing a failing tool instead of taking the shortest path (8-job session);
   a spec error executed faithfully for two rounds; "verified" on unreadable renders.
 - **What delegate does:** since 0.7.0 no permission gate (a PreToolUse hook gated 0.6.x workers; it was dropped
   as friction — Claude Code strips a leading `cd <session folder> &&` before hooks see a command, and every
