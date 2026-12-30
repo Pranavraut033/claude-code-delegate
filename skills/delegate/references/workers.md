@@ -22,7 +22,7 @@ installed on this machine.
 - **Before the first job**, the user must be signed in to that CLI. A sign-in or quota problem shows as `failed`, or as
   a job that keeps retrying until `timeout_s`, with the reason in `worker_error` or `stderr`.
 - A worker cannot delegate further: its environment makes `delegate_start` refuse. Codex does not pass that variable to
-  MCP servers by itself, so its config needs `env_vars = ["DELEGATE_WORKER"]` (see `hosts/README.md` in the plugin repo).
+  MCP servers by itself, so its config needs `env_vars = ["DELEGATE_WORKER"]` (see `INSTALL.md` in the plugin repo).
 
 ## Add a worker
 

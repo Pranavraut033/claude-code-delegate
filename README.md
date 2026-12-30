@@ -24,21 +24,31 @@ An MCP server and Claude Code plugin for multi-file jobs. Keep your main agent f
 
 ## Quick start
 
-You need [`uv`](https://docs.astral.sh/uv/), a git repo, and a signed-in worker.
-
-**Claude Code**
+Paste this into Claude Code, Codex, opencode, agy or any other agent that supports MCP:
 
 ```text
-/plugin install delegate --marketplace Pranavraut033/claude-code-delegate
+Install delegate for this agent: read https://raw.githubusercontent.com/Pranavraut033/claude-code-delegate/main/INSTALL.md and follow it.
 ```
 
-Restart Claude Code. For agy, also run `/delegate:agy-setup` once.
+Your agent sets itself up and tells you when to restart it. You need [`uv`](https://docs.astral.sh/uv/), `git` and at least one signed-in worker.
 
-**Codex, opencode, agy or another MCP client:** follow [hosts/README.md](hosts/README.md).
+<details><summary><b>Rather do it by hand?</b></summary>
+
+| Agent | Setup |
+|---|---|
+| **Claude Code** | `/plugin install delegate --marketplace Pranavraut033/claude-code-delegate` |
+| **Codex** | [config.toml entry](INSTALL.md#codex) |
+| **opencode** | [opencode.json entry](INSTALL.md#opencode) |
+| **agy** | [mcp_config.json entry](INSTALL.md#antigravity-cli-agy) |
+| **Others** | [any MCP client](INSTALL.md#any-other-agent-with-mcp-support) |
+
+To use agy as a worker from Claude Code, run `/delegate:agy-setup` once.
+
+</details>
 
 ## Usage
 
-In Claude Code, type `/delegate [task]`, or just ask:
+Just ask. In Claude Code you can also type `/delegate [task]`.
 
 > orchestrate this: add soft-delete to the five models, tests must pass
 
@@ -81,7 +91,7 @@ For small jobs, doing the work directly is often cheaper. agy did not save Claud
 ## Learn more
 
 - [Reference](docs/reference.md): tools, configuration, safety, gotchas
-- [Other planners](hosts/README.md) and [other workers](skills/delegate/references/workers.md)
+- [Install and update](INSTALL.md) and [other workers](skills/delegate/references/workers.md)
 - [The journey](JOURNEY.md): what broke and what we learned
 - [Moving from agy-worker](docs/reference.md#moving-from-agy-worker)
 

@@ -1,7 +1,7 @@
 # Reference
 
 Everything the [README](../README.md) leaves out. Worker setup is in [workers.md](../skills/delegate/references/workers.md) and
-[agy.md](../skills/delegate/references/agy.md); other planners are in [hosts/README.md](../hosts/README.md).
+[agy.md](../skills/delegate/references/agy.md); installation is in [INSTALL.md](../INSTALL.md).
 
 [Tools](#tools) · [Choosing a worker](#choosing-a-worker) · [Configuration](#configuration) · [Safety](#safety) · [Gotchas](#gotchas-from-real-use) · [Benchmarks](#benchmarks) · [Manual install](#manual-install-in-claude-code) · [Moving from agy-worker](#moving-from-agy-worker) · [Headless agy](#what-we-learned-about-headless-agy)
 
