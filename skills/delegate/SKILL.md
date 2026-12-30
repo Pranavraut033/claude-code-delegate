@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Plan a multi-file job on the strongest model, cut it into clusters of related tasks, and hand each cluster to the cheapest worker that will finish it — a Claude Code subagent on Haiku (mechanical), Sonnet (judgment) or Opus (creative, with the user's OK), or the Antigravity CLI (agy) — through the delegate MCP server, which snapshots the tree, guards the worker, runs your checks and returns one verdict. Use when the user says /delegate, "orchestrate this", "fan this out to subagents", "hand this to agy/Gemini", for multi-file builds or the same change across many files, long unattended runs (renders, build chains, test suites), reading volume too large for this session's context, or when Claude's usage limit is nearly spent. Not for work this session can finish in a few calls, and not for decisions — those stay here.
+description: Plan a multi-file job on the strongest model, cut it into clusters of related tasks, and hand each cluster to the cheapest worker that will finish it — a Claude Code subagent on Haiku (mechanical), Sonnet (judgment) or Opus (creative, with the user's OK), the Antigravity CLI (agy), or another command-line agent (Codex, opencode) — through the delegate MCP server, which snapshots the tree, guards the worker, runs your checks and returns one verdict. Use when the user says /delegate, "orchestrate this", "fan this out to subagents", "hand this to agy/Gemini/codex/opencode", for multi-file builds or the same change across many files, long unattended runs (renders, build chains, test suites), reading volume too large for this session's context, or when Claude's usage limit is nearly spent. Not for work this session can finish in a few calls, and not for decisions — those stay here.
 ---
 
 # /delegate — plan here, a cheap worker builds, one verdict comes back
@@ -80,7 +80,7 @@ planning. Explore unfamiliar code with an Explore subagent, not by reading it al
 
 ## 2. Write the brief and the checks
 
-`delegate_start(brief, cwd, allowed_files, backend="subagent"|"agy", model=<tier from `server/models.json` `subagent_models`: haiku|sonnet|opus|fable> (required: the server errors without it and lists the current tiers), opus_ok=…, checks=[…],
+`delegate_start(brief, cwd, allowed_files, backend="subagent"|"agy"|<CLI worker>, model=<tier from `server/models.json` `subagent_models`: haiku|sonnet|opus|fable> (required: the server errors without it and lists the current tiers), opus_ok=…, checks=[…],
 commands=[…], protect=[…], outputs=[…], lend=[…])`. The server wraps the brief in the guard (scope, exact
 commands, stay on task, no code smuggled into files a command runs, report shape) — don't repeat those.
 
@@ -167,6 +167,9 @@ On its one notice, `delegate_verdict` every job in one message. Always:
 
 **agy worker.** `backend="agy"` launches the Antigravity CLI and returns `wait_cmd`/`watch_cmd`; permissions,
 quota, models and the hand-off loop are in `references/agy.md`.
+
+**Codex, opencode or another CLI worker.** Only when the user names one or wants that vendor's quota: `backend="codex"`
+(`delegate_workers()` lists what is installed), `checks` required, `wait_cmd` as for agy. Read `references/workers.md` first.
 
 **If `delegate_start` comes back rejected or as an error**, run `delegate_status()` before saying nothing
 started (the desktop app once ran a declined call [ours]); cancel any job from the last minute that is yours.

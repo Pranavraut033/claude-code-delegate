@@ -4,14 +4,16 @@
 # dependencies = ["mcp>=2.3,<3", "rich>=13"]
 # ///
 """MCP server for the delegate plugin: hand a planned work package to a worker — a Claude Code subagent
-(the session spawns it with the fields delegate_start returns) or the Antigravity CLI (`agy`, launched here) —
-then check it with one verdict.
+(the session spawns it with the fields delegate_start returns), the Antigravity CLI (`agy`, launched here), or
+any other command-line agent described in workers.py (codex, claude, opencode, your own) — then check it with
+one verdict. The caller can be any MCP client, not only Claude Code.
 
     uv run --script server.py                # stdio MCP server
     uv run --script server.py selftest       # snapshot/discard check, no agy
     uv run --script server.py watch [job]    # live view of a job for humans
     uv run --script server.py wait <job>     # block until a job ends (background waiter)
     uv run --script server.py usage          # agy quota left
+    uv run --script server.py workers        # which workers this machine can run
 
 Workers edit in place. Before each job the whole working tree is snapshotted into a git tree
 object through a throwaway index (HEAD, branch and the real index are never touched), so
@@ -21,6 +23,8 @@ Job state lives on disk under $DELEGATE_HOME/jobs, so jobs outlive a server rest
 import fnmatch, hashlib, itertools, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+import workers
 
 JOBS = Path(os.environ.get("DELEGATE_HOME") or Path.home() / ".local/state/delegate") / "jobs"
 AGY = shutil.which("agy") or str(Path.home() / ".local/bin/agy")
@@ -92,11 +96,12 @@ def _guard(m, brief):
     if m.get("outputs"):
         files += (". The commands you run also write these; never edit them with your file tools: "
                   + ", ".join(m["outputs"]))
-    if m.get("backend") == "subagent":
+    if _is_cli(m) or m.get("backend") == "subagent":
         deny = ("If a command is refused, never look for a workaround (another command, a script, a file "
                 "another command runs): mark that task BLOCKED and continue.")
-        rules = ("- Your shell starts outside the job's folder; each command below cds into it first.\n"
-                 "- Commands to run, exactly as written: "
+        rules = ("- Do this work yourself: never hand it to another agent or call a delegate_* tool.\n" if _is_cli(m) else
+                 "- Your shell starts outside the job's folder; each command below cds into it first.\n")
+        rules += ("- Commands to run, exactly as written: "
                  + ("; ".join(f"`{c}`" for c in _job_commands(m)) or "none")
                  + ". Read-only ls/cat/grep/git status|diff|log are also fine.\n")
         if m.get("protect"):
@@ -113,8 +118,9 @@ def _guard(m, brief):
 
 def _job_commands(m):
     """What a subagent worker may run: the brief's commands plus the checks (it runs them before saying done).
-    Each starts with a cd into the job's cwd: a subagent's shell starts in the session's folder, not the job's."""
-    cd = f"cd {shlex.quote(m['cwd'])} && "
+    Each starts with a cd into the job's cwd: a subagent's shell starts in the session's folder, not the job's.
+    A CLI worker is launched in the job's cwd and needs none."""
+    cd = "" if _is_cli(m) else f"cd {shlex.quote(m['cwd'])} && "
     return [cd + c for c in dict.fromkeys((m.get("commands") or []) + (m.get("checks") or []))]
 
 
@@ -280,7 +286,84 @@ def _save(m):
     _meta_path(m["id"]).write_text(json.dumps(m, indent=1))
 
 
+def _is_cli(m):
+    """A worker from workers.py: one process per round, output straight to the round's file."""
+    return m.get("backend") not in (None, "agy", "subagent")
+
+
+def _rc(m, n):
+    """Exit code of round n's process; None while it runs, or if the server died before it could be recorded."""
+    try:
+        return int((JOBS / m["id"] / f"r{n}.rc").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _launch_cli(m, prompt, session=None):
+    """One round of a CLI worker. stdout goes to the round's file, not through this server, so a restart of the
+    server (or the end of the host's session) loses nothing. The launch config is kept in the job's meta."""
+    n, d = len(m["rounds"]) + 1, JOBS / m["id"]
+    cmd, stdin = workers.argv(m["worker"], prompt, "" if m["model"] == "default" else m["model"],
+                              m.get("effort"), session, m.get("network"), _job_commands(m))
+    (d / f"r{n}.prompt").write_text(stdin or "")
+    with open(d / f"r{n}.prompt") as i, open(d / f"r{n}.jsonl", "w") as o, open(d / f"r{n}.err", "w") as e:
+        p = subprocess.Popen(cmd, cwd=m["cwd"], stdin=i, stdout=o, stderr=e, env=workers.env(), start_new_session=True)
+    m["pid"] = p.pid
+    m["rounds"].append({"n": n, "started": time.time(), "err": f"r{n}.err"})
+    _save(m)
+
+    def reap():  # an unreaped child still answers kill(pid, 0) and would look alive to `wait` in another process
+        rc, tmp = p.wait(), d / f"r{n}.rc.tmp"
+        if d.exists():
+            tmp.write_text(str(rc))
+            tmp.rename(d / f"r{n}.rc")
+    threading.Thread(target=reap, daemon=True).start()
+
+
+def _parse_cli(m):
+    """Same shape as _parse, from a CLI worker's output. A round ends when its process does."""
+    edits, commands, steps, denied, per, total, took = [], [], [], [], {}, 0, 0
+    r = out = None
+    for r in m["rounds"]:
+        f = JOBS / m["id"] / f"r{r['n']}.jsonl"
+        out = workers.PARSERS[m["worker"]["format"]](f.read_text(errors="replace") if f.exists() else "")
+        for e in out["edits"]:
+            e = os.path.realpath(os.path.join(m["cwd"], e))
+            if e not in edits:
+                edits.append(e)
+        commands += out["commands"]
+        steps += [{**s, "round": r["n"]} for s in out["steps"]]
+        denied = out["denied"]  # this round's only: a denial the fix-up round got past must not keep the job unclean
+        if out["session"] and out["session"] != m.get("conversation"):
+            m["conversation"] = out["session"]
+            _save(m)
+        if out["tokens"] is not None:
+            if out["tokens_cumulative"]:
+                per[m.get("conversation")] = out["tokens"]
+            else:
+                total += out["tokens"]
+        took += max(0, f.stat().st_mtime - r["started"]) if f.exists() else 0
+    if r is None or _alive(m):
+        return edits, commands, steps, denied, None
+    rc = _rc(m, r["n"])
+    # no exit code (the server was gone when it ended): a report without an error is the best sign it finished
+    ok = not out["error"] and (rc == 0 if rc is not None else bool(out["report"]))
+    err = out["error"] or (None if ok else f"the worker exited with code {rc}" if rc is not None
+                           else "the worker ended without a report")
+    known = m["worker"]["format"] != "text"
+    return edits, commands, steps, denied, {
+        "status": "SUCCESS" if ok else "ERROR", "error": err, "response": out["report"] or "", "duration_seconds": took,
+        "_tokens": (total + sum(per.values())) if known else None, "_denied_now": out["denied_last"]}
+
+
+def _attributed(m):
+    """False when the worker's output does not say which files it edited (format "text")."""
+    return not _is_cli(m) or m["worker"]["format"] != "text"
+
+
 def _alive(m):
+    if _is_cli(m) and m["rounds"] and _rc(m, m["rounds"][-1]["n"]) is not None:
+        return False
     p = PROCS.get(m["id"])
     if p is not None:
         return p.poll() is None
@@ -494,6 +577,8 @@ def _parse(m):
     """Fold every round's events into what agy did."""
     if m.get("backend") == "subagent":
         return _parse_subagent(m)
+    if _is_cli(m):
+        return _parse_cli(m)
     edits, commands, steps, denied = [], [], [], []
     result, conv, seen, tokens = None, m.get("conversation"), {}, {}
     for r in m["rounds"]:
@@ -546,6 +631,11 @@ def _state(m, result):
     if _alive(m):
         last = max((JOBS / m["id"]).glob("r*.jsonl"), key=os.path.getmtime)
         quiet = time.time() - os.path.getmtime(last)
+        if _is_cli(m):
+            if quiet <= m["worker"].get("stall_s", STALL_S):
+                return "running"
+            steps = _parse_cli(m)[2]  # a worker that logs a command when it starts is not stalled while it runs
+            return "running" if steps and steps[-1]["state"] == "ACTIVE" else "stalled"
         if quiet > STALL_S:
             steps = [e["step_update"] for e in _events(m, len(m["rounds"])) if e.get("event") == "step_update"]
             if steps and steps[-1].get("tool_name") == "run_command" and steps[-1].get("state") == "ACTIVE":
@@ -563,26 +653,29 @@ def _allowed(m, path, key="allowed"):
     return False
 
 
-from mcp.server.mcpserver import MCPServer  # noqa: E402  (selftest runs without the server)
+from mcp.server.mcpserver import Context, MCPServer  # noqa: E402  (selftest runs without the server)
 
 mcp = MCPServer("delegate", instructions=(
     "Hand a planned work package to a worker and check it with one verdict. delegate_start snapshots the tree "
     "and writes the guarded brief; backend='subagent' (default) returns `agent` fields for the Agent tool "
-    "(a delegate:worker subagent on haiku, sonnet or opus), backend='agy' launches the Antigravity CLI. When the "
+    "(a delegate:worker subagent on haiku, sonnet or opus; Claude Code only), backend='agy' launches the Antigravity "
+    "CLI, backend='codex'|'claude'|'opencode' (or one from workers.json) launches that CLI; delegate_workers lists "
+    "what is installed. After a launch, run wait_cmd in the background or call delegate_wait. When the "
     "worker finishes, delegate_verdict runs your checks and reports scope, denials, unattributed and protected "
     "changes, a sample diff and `clean`. delegate_diff/delegate_discard audit or revert; delegate_resume opens a "
     "fix-up round. Nothing is committed."))
 
 
 @mcp.tool()
-def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | None = None, backend: str = "subagent",
+def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | None = None, backend: str | None = None,
                    model: str | None = None, checks: list[str] | None = None, commands: list[str] | None = None,
                    protect: list[str] | None = None, outputs: list[str] | None = None,
                    lend: list[str] | None = None, timeout_s: int = 3600, network: bool = False,
                    check_timeout_s: int = 600, mcp: list[str] | None = None, handoff: bool = False,
-                   opus_ok: bool | None = None, spec: str | None = None, cluster: str | None = None) -> dict:
+                   opus_ok: bool | None = None, spec: str | None = None, cluster: str | None = None,
+                   effort: str | None = None, ctx: Context | None = None) -> dict:
     """Start a worker on a work package (several related tasks), in place in `cwd` (absolute path).
-    backend="subagent" (default): a Claude Code subagent does the work. Nothing is launched here: the job is
+    backend="subagent" (default in Claude Code, and only there; other hosts must name a backend): a Claude Code subagent does the work. Nothing is launched here: the job is
     snapshotted, the guarded brief is written to a file, and you get `agent` — pass its fields to the Agent tool
     (subagent_type, model "haiku"|"sonnet"|"opus", prompt, run_in_background) — then call delegate_verdict(job) when
     the worker's completion notice arrives. The worker runs under the session's own permissions. `commands`:
@@ -591,6 +684,10 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     Antigravity CLI does the work (model: an `agy models` slug, a family name such as "helium", "neon" or "carbon", or a Claude tier
     "haiku"|"sonnet"|"opus" meaning the cheapest agy model whose index score is at least that tier's; default
     haiku-tier; a dropped flash/argon slug lands on its tier; the agy-only parameters below apply).
+    backend="codex"|"claude"|"opencode", or a name from workers.json (see delegate_workers): that CLI is launched
+    headless in `cwd` under its own permissions. model: a model id that CLI accepts, or "default" for the one it is
+    configured with; `effort`: its reasoning effort, optional. `checks` are required, as for agy; `mcp` does not
+    apply. Then wait_cmd / watch_cmd / delegate_resume work as for agy, but each round is a new process.
     `brief` says the
     exact change, what done means, and which checks to run. `allowed_files` are the only
     paths agy may edit (absolute, or relative to cwd; a directory or a glob also works).
@@ -615,11 +712,31 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     answer to "may creative clusters use Opus workers this session?" — pass it once, after asking; the server
     remembers it for the session. model="opus" before any answer returns `ask_user` and starts nothing; after
     a no it runs on sonnet."""
+    if os.environ.get("DELEGATE_WORKER"):
+        return {"error": "you are a delegate worker: do the work yourself, do not delegate it further"}
     if spec:  # a plan's spec file: nothing is retyped between the planner and the worker
-        return _start_from_spec(spec, cluster)
+        return _start_from_spec(spec, cluster, ctx)
     cwd = os.path.realpath(os.path.expanduser(cwd))
-    if backend not in ("subagent", "agy"):
-        return {"error": f"backend must be 'subagent' or 'agy', not {backend!r}"}
+    host = _host(ctx)
+    try:
+        clis = workers.load(JOBS.parent)
+    except (ValueError, OSError, AttributeError) as e:  # JSONDecodeError is a ValueError
+        return {"error": f"workers.json: {e}"}
+    ready = [k for k, w in clis.items() if workers.binary(w)] + (["agy"] if os.path.exists(AGY) else [])
+    if backend is None:
+        if host != "claude-code":
+            return {"error": f"backend is required on this host ({host}). Installed here: {ready}"}
+        backend = "subagent"
+    if backend == "subagent" and host != "claude-code":
+        return {"error": f"backend 'subagent' needs Claude Code's Agent tool; this host is {host}. Use "
+                         f"backend='claude' for Claude workers. Installed here: {ready}"}
+    if backend not in ("subagent", "agy") and backend not in clis:
+        return {"error": f"backend must be one of {['subagent', 'agy', *clis]}, not {backend!r}"}
+    cli = clis.get(backend)
+    if cli and not workers.binary(cli):
+        return {"error": f"{cli['start'][0]!r} is not installed or not on PATH. Installed here: {ready}"}
+    if cli and mcp:
+        return {"error": f"mcp lending works with agy only; configure MCP servers in {backend} itself"}
     cfg = _map()
     subs = cfg.get("subagent_models") or ["haiku", "sonnet", "opus"]
     if not model:  # a silent default hid the choice: 'haiku' ran every job that named none
@@ -628,6 +745,9 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
             return {"error": "model is required. Tiers now resolve to " + str(tr["tiers"]) + "; or name a family or "
                     f"slug from `agy models`: {_agy_models()}" + (f". No scores yet (never picked by tier): "
                     f"{tr['unmapped']}" if tr["unmapped"] else "") + ". Decide per cluster, never default."}
+        if cli:
+            return {"error": f"model is required: a model id {backend} accepts, or \"default\" for the one it is "
+                             "configured with" + (f", or a tier: {cli['tiers']}" if cli.get("tiers") else "")}
         return {"error": f"model is required: one of {subs}, cheapest first. Decide per cluster (SKILL.md §1), "
                          "never default."}
     note = None
@@ -638,10 +758,11 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     if opus_ok is not None:
         OPUS_OK["ok"] = opus_ok
     opus_note = None
-    if backend == "subagent" and model in (cfg.get("premium") or ["opus"]):
+    premium = next((p for p in cfg.get("premium") or ["opus"] if p in model.lower()), None)  # `claude` takes full ids too
+    if premium and (model == premium if backend == "subagent" else backend == "claude"):
         if "ok" not in OPUS_OK:
-            return {"ask_user": f"Use {model.title()} workers for creative clusters this session? (Yes / No, use Sonnet)",
-                    "then": "ask once with AskUserQuestion, then call delegate_start again with opus_ok=true|false; "
+            return {"ask_user": f"Use {premium.title()} workers for creative clusters this session? (Yes / No, use Sonnet)",
+                    "then": "ask the user once (AskUserQuestion in Claude Code), then call delegate_start again with opus_ok=true|false; "
                             "the answer holds for every later job this session"}
         if not OPUS_OK["ok"]:
             opus_note = f"the user declined {model} this session: running on sonnet"
@@ -653,9 +774,9 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
     if not os.path.isdir(cwd):
         return {"error": f"cwd {cwd} is not a directory"}
     if not allowed_files:
-        return {"error": "allowed_files is empty: name the files agy may edit"}
-    if backend == "agy" and checks is None:  # 9 of 32 Argon jobs ran with none: the verdict then can't judge
-        return {"error": "agy jobs need checks=[…] (shell commands the verdict runs); pass checks=[] only for "
+        return {"error": "allowed_files is empty: name the files the worker may edit"}
+    if backend != "subagent" and checks is None:  # 9 of 32 Argon jobs ran with none: the verdict then can't judge
+        return {"error": f"{backend} jobs need checks=[…] (shell commands the verdict runs); pass checks=[] only for "
                          "work no command can check, such as research"}
     allowed = [a if os.path.isabs(a) else os.path.join(cwd, a) for a in allowed_files]
     top = _toplevel(cwd)
@@ -674,6 +795,11 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
         return {"error": str(e)}
     if backend == "subagent":
         out = _start_subagent(m, brief, top)
+        if opus_note:
+            out["model_note"] = opus_note
+        return out
+    if cli:
+        out = _start_cli(m, brief, cli, effort)
         if opus_note:
             out["model_note"] = opus_note
         return out
@@ -706,10 +832,10 @@ def delegate_start(brief: str = "", cwd: str = "", allowed_files: list[str] | No
 
 
 START_ARGS = {"brief", "cwd", "allowed_files", "backend", "model", "checks", "commands", "protect", "outputs", "lend",
-              "timeout_s", "network", "check_timeout_s", "mcp", "handoff", "opus_ok"}
+              "timeout_s", "network", "check_timeout_s", "mcp", "handoff", "opus_ok", "effort"}
 
 
-def _start_from_spec(spec, cluster):
+def _start_from_spec(spec, cluster, ctx=None):
     """delegate_start's arguments for one cluster of a plan's spec.json; the brief is read from its own file."""
     sp = Path(spec).expanduser()
     try:
@@ -719,9 +845,57 @@ def _start_from_spec(spec, cluster):
             a["brief"] = (sp.parent / a.pop("brief_file")).read_text()
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
         return {"error": f"spec {spec} cluster {cluster!r}: {type(e).__name__} {e}"}
-    out = delegate_start(**{k: v for k, v in a.items() if k in START_ARGS})
+    out = delegate_start(**{k: v for k, v in a.items() if k in START_ARGS}, ctx=ctx)
     out.update(spec=str(sp), cluster=cluster)
     return out
+
+
+def _host(ctx=None):
+    """The MCP client this server runs under: $DELEGATE_HOST if set, else the name it gave at initialize. A client
+    that says nothing counts as Claude Code, the host this plugin was first written for."""
+    name = os.environ.get("DELEGATE_HOST")
+    if not name and ctx is not None:
+        try:
+            name = ctx.session.client_params.client_info.name
+        except AttributeError:
+            pass
+    return name or "claude-code"
+
+
+def _start_cli(m, brief, cli, effort):
+    m["model"] = (cli.get("tiers") or {}).get(m["model"], m["model"])
+    m["worker"], m["effort"] = cli, effort
+    (JOBS / m["id"]).mkdir(parents=True)
+    try:
+        _launch_cli(m, _guard(m, brief))
+    except OSError as e:  # e.g. a {prompt} argument longer than the system allows
+        shutil.rmtree(JOBS / m["id"])
+        return {"error": f"could not start {cli['start'][0]}: {e}"}
+    out = {"job": m["id"], "git": bool(m["top"]), "model": m["model"], "wait_cmd": _wait_cmd(m["id"]),
+           "watch_cmd": _wait_cmd(m["id"]).replace(" wait ", " watch "),
+           "then": "run wait_cmd as a background task, or call delegate_wait(job) and then delegate_verdict(job)"}
+    if not _attributed(m):
+        out["note"] = "this worker's output does not say which files it edited: the verdict cannot tell its edits from others'"
+    if not m["top"]:
+        out["warning"] = "not a git repo: delegate_diff and delegate_discard cannot work for this job"
+    return out
+
+
+@mcp.tool()
+def delegate_workers(ctx: Context | None = None) -> dict:
+    """Backends delegate_start accepts and whether each can run here: the CLI's path (null: not installed), whether
+    it takes fix-up rounds, whether its edits can be attributed, and its model tiers if any are configured. `host` is
+    the client you run in. Add workers in the file `config` names."""
+    host, cfg = _host(ctx), JOBS.parent / "workers.json"
+    try:
+        clis = workers.load(JOBS.parent)
+    except (ValueError, OSError, AttributeError) as e:
+        return {"error": f"{cfg}: {e}"}
+    out = {"subagent": {"available": host == "claude-code", "tiers": _map().get("subagent_models")},
+           "agy": {"path": AGY if os.path.exists(AGY) else None, "resume": True, "attribution": True}}
+    out.update({k: {"path": workers.binary(w), "resume": bool(w.get("resume")), "attribution": w["format"] != "text",
+                    **({"tiers": w["tiers"]} if w.get("tiers") else {})} for k, w in clis.items()})
+    return {"host": host, "workers": out, "config": str(cfg)}
 
 
 def _start_subagent(m, brief, top):
@@ -766,24 +940,27 @@ def _run_checks(m):
 
 def _verdict(job):
     """One compact answer for a finished round: state, cost, scope, stat, each check. `clean` means
-    done, nothing denied, nothing outside allowed_files and every check passed; `not_from_agy_edits`
+    done, nothing denied, nothing outside allowed_files and every check passed; `not_from_worker_edits`
     is listed apart because other sessions legitimately edit the same tree."""
     m = _load(job)
     st = delegate_status(job)
     v = {k: st.get(k) for k in ("job", "state", "round", "elapsed_s", "tokens", "quota_drop_pct",
-                                "denied", "edits", "agy_error", "hint", "stderr") if st.get(k) not in (None, [], {})}
+                                "denied", "edits", "worker_error", "hint", "stderr") if st.get(k) not in (None, [], {})}
     v["report"] = (st.get("report") or "")[:2500] or None
     if m.get("top"):
         d = delegate_diff(job, max_chars=0)
         if d["sibling"]:  # another job's files, edited during this run: not this worker's scope problem
             v["sibling"] = d["sibling"]
-        v.update(out_of_scope=d["out_of_scope"], not_from_agy_edits=d["not_from_agy_edits"],
+        v.update(out_of_scope=d["out_of_scope"], not_from_worker_edits=d["not_from_worker_edits"],
                  stat=d["stat"].strip().splitlines()[-1:] or ["no changes"])
         # changed inside the package without an agy edit step: another session, or agy running code it
         # wrote (benchmark 5: a migration script hidden in __init__.py, run via the allowed test command)
         # declared outputs are expected to change without an edit step (Ep 3: every generator job read unclean)
-        v["unattributed"] = [f for f in d["not_from_agy_edits"]
-                             if _allowed(m, _abs(m, f)) and not _allowed(m, _abs(m, f), "outputs")]
+        v["unattributed"] = [f for f in d["not_from_worker_edits"]
+                             if _allowed(m, _abs(m, f)) and not _allowed(m, _abs(m, f), "outputs")] if _attributed(m) else []
+        if not _attributed(m):
+            v.pop("not_from_worker_edits")
+            v["attribution"] = "none: this worker's output does not say which files it edited"
         changed = [f for f in d["changed"] if f not in d["out_of_scope"] and f not in d["sibling"] and not _allowed(m, _abs(m, f), "outputs")]
         if changed:  # light quality check for free: one changed file, capped
             pick = changed[len(changed) // 2]  # ponytail: middle file, not random; the first is often trivial
@@ -804,7 +981,8 @@ def _verdict(job):
     checks = _run_checks(m) if st["state"] != "running" else []
     v["checks"] = checks
     v["all_checks_pass"] = all(c["ok"] for c in checks) if checks else None
-    finished = st["state"] == "done" or bool(st.get("agy_error") and st.get("report"))
+    # agy only: a CLI worker's "report" can be an interim message or a printed error, so its failure stands
+    finished = st["state"] == "done" or bool(not _is_cli(m) and st.get("worker_error") and st.get("report"))
     # the worker's own report: passing checks don't cover a task it failed, skipped or was blocked on
     v["not_done"] = [ln.strip()[:120] for ln in (v.get("report") or "").splitlines()
                      if re.match(r"\s*\d+\.\s*(failed|skipped|blocked)\b", ln, re.I)]
@@ -959,7 +1137,7 @@ def delegate_rate(job: str, score: int, rater: str, note: str = "") -> dict:
     m = _load(job)
     m["rating"] = {"score": score, "rater": rater, "note": note[:300], "at": time.time()}
     _save(m)
-    row = next(r for r in delegate_scoreboard()["models"] if r["model"] == m["model"])
+    row = next(r for r in delegate_scoreboard()["models"] if (r["model"], r["backend"]) == (m["model"], m.get("backend") or "agy"))
     return {"job": job, "model": m["model"], "rating": score, "avg_rating": row["avg_rating"], "rated": row["rated"]}
 
 
@@ -1111,7 +1289,7 @@ def delegate_status(job: str | None = None, steps: int = 5, full_report: bool = 
                      for x in done_steps[-steps:]],
            "edits": [_rel(m, e) for e in edits], "commands": [c[:120] for c in commands],
            "denied": denied, "denied_now": bool((result or {}).get("_denied_now")),
-           "agy_error": (result or {}).get("error"), "report": report or None,
+           "worker_error": (result or {}).get("error"), "report": report or None,
            "tokens": (result or {}).get("_tokens"), "session": "open" if _live(m) else "closed"}
     if m.get("backend") == "subagent":
         out.update(session="subagent", tokens_by_model=(result or {}).get("_by_model"))
@@ -1127,7 +1305,11 @@ def delegate_status(job: str | None = None, steps: int = 5, full_report: bool = 
                                  if k in m["quota_after"]}
     if err and (state != "done" or "error" in err.lower()):
         out["stderr"] = err[-400:]
-    if (result or {}).get("_denied_now"):
+    if _is_cli(m) and (result or {}).get("_denied_now"):
+        out["hint"] = (f"The worker stopped on something its permissions refused (see `denied`), so its work may be "
+                       f"partial. Allow it in {m['backend']}'s own configuration or tell the worker to do without, "
+                       "then delegate_resume.")
+    elif (result or {}).get("_denied_now"):
         # a resume after a denial-ended run wedged (0 tool steps, ~40k output tokens) on 2026-10-19
         out["hint"] = ("This round ended on a denied command (see `denied`), so its edits may be partial "
                        "and there is no report; audit the diff first. Grant the rule (delegate_permissions) or "
@@ -1186,7 +1368,7 @@ def delegate_diff(job: str, files: list[str] | None = None, max_chars: int = 600
     return {"changed": [_rel(m, f) for f in changed],
             "out_of_scope": [_rel(m, f) for f in outside if f not in sib],
             "sibling": {_rel(m, f): j for f, j in sib.items()},
-            "not_from_agy_edits": [_rel(m, f) for f in changed if f not in edits],
+            "not_from_worker_edits": [_rel(m, f) for f in changed if f not in edits],
             "commands": [c[:120] for c in commands], "denied": denied,
             "stat": _git(top, "diff", "--stat", m["base"], now).decode(),
             "diff": diff[:max_chars] + (f"\n...[truncated, {len(diff)} chars: pass files=[…]]"
@@ -1213,11 +1395,18 @@ def delegate_resume(job: str, message: str, checks: list[str] | None = None) -> 
         return {"job": job, "round": n, "send": f"Job {job}, round {n}. {message}",
                 "how": "SendMessage this to the same worker (its id is in the Agent result) while its cache is "
                        "warm (5 min); then delegate_verdict(job) on its notice"}
+    if _is_cli(m) and not m["worker"].get("resume"):
+        return {"error": f"{m['backend']} takes no fix-up rounds; start a new job with the failing output in its brief"}
     if not m.get("conversation"):
         return {"error": "no conversation id recorded for this job; start a new one"}
     m.pop("cancelled", None)
     if checks is not None:
         m["checks"] = checks
+    if _is_cli(m):
+        if _alive(m):  # stalled, not finished: two processes must not share one conversation
+            return {"error": "the worker's process is still alive (stalled); delegate_cancel first, then resume"}
+        _launch_cli(m, _guard(m, message), m["conversation"])
+        return {"job": job, "round": len(m["rounds"]), "session": "restarted", "wait_cmd": _wait_cmd(job)}
     if _live(m) and not (result or {}).get("_denied_now"):
         _send(m, _guard(m, message))
         how = "live"
@@ -1235,6 +1424,8 @@ def delegate_close(job: str) -> dict:
     m = _load(job)
     if m.get("backend") == "subagent":
         return {"job": job, "session": "subagent", "note": "nothing to close: the subagent ends by itself"}
+    if _is_cli(m):
+        return {"job": job, "session": m["backend"], "note": "nothing to close: each round's process ends by itself"}
     _close(m)
     _release_mcp(m)
     return {"job": job, "session": "closed"}
@@ -1268,6 +1459,8 @@ def delegate_discard(job: str, files: list[str] | None = None) -> dict:
         return {"error": "job is not in a git repo; nothing to restore from"}
     if _alive(m):
         return {"error": "job is still running; delegate_cancel first"}
+    if not files and not _attributed(m):
+        return {"error": "this worker's edits are not attributed: pass files=[…] (delegate_diff lists what changed)"}
     top = Path(m["top"])
     edits, *_ = _parse(m)
     restored, removed = [], []
@@ -1361,7 +1554,7 @@ def selftest():
         dd = delegate_diff("t")
         assert sorted(dd["changed"]) == ["a.py", "keep.txt", "new.py"], dd
         assert dd["out_of_scope"] == ["keep.txt", "new.py"], dd
-        assert dd["not_from_agy_edits"] == ["keep.txt"], dd
+        assert dd["not_from_worker_edits"] == ["keep.txt"], dd
         assert "new.py" not in delegate_diff("t", files=["a.py"])["diff"]  # file-scoped diff
         m["outputs"] = [str(repo / "keep.txt")]; _save(m)  # declared output: not out of scope
         assert delegate_diff("t")["out_of_scope"] == ["new.py"]
@@ -1448,7 +1641,7 @@ def selftest():
         "usage": {"total_tokens": 5}}}) + "\n")
     (JOBS / "t_503/s1.err").write_text("")
     v = _verdict("t_503")
-    assert v["state"] == "failed" and v["checks"] and v["clean"] and "503" in v["agy_error"], v
+    assert v["state"] == "failed" and v["checks"] and v["clean"] and "503" in v["worker_error"], v
     # lending: a path, a missing name; a Claude MCP entry converted to agy's shape
     sk = JOBS.parent / "SKILL.md"
     sk.write_text("---\nname: x\n---\nDo the thing.\n")
@@ -1511,6 +1704,7 @@ def selftest():
                  "npm run test": False, "python3 b.py --only=g07": False, "python3 b.py --only=g": True}, c
     _selftest_subagent()
     _selftest_scoreboard()
+    _selftest_workers()
     av = ["gemini-helium-" + e for e in EFFORTS] + ["gemini-4-hydrogen-" + e for e in EFFORTS] + \
          ["gemini-4-neon-" + e for e in EFFORTS] + ["gemini-4-carbon-" + e for e in EFFORTS[:3]] + ["claude-opus-5-5-high"]
     assert _resolve_model("opus", av)[0] == "gemini-helium-high"  # 50 >= Opus 5.5 high 48, cheapest
@@ -1528,6 +1722,144 @@ def selftest():
     m = _map()
     assert all(isinstance(v, int) for f in m["families"].values() for v in f["scores"].values())
     print("selftest ok")
+
+
+def _selftest_workers():
+    """CLI workers: the parsers on lines captured from the real CLIs, the command lines, and the whole job
+    lifecycle (start, verdict, resume, denial, crash, cancel) with a shell script standing in for the CLI."""
+    global JOBS
+    J = lambda *ev: "".join(json.dumps(e) + "\n" for e in ev)
+    item = lambda t, **k: {"type": t, "item": k}
+    cx = J({"type": "thread.started", "thread_id": "T"},
+           item("item.completed", id="i0", type="error", message="Model metadata not found", severity="warning"),
+           item("item.completed", id="i1", type="file_change", status="completed", changes=[{"path": "/r/a.py", "kind": "update"}]),
+           item("item.started", id="i2", type="command_execution", command="/bin/bash -lc 'cat a.py'", status="in_progress"),
+           item("item.completed", id="i2", type="command_execution", command="/bin/bash -lc 'cat a.py'", exit_code=0,
+                aggregated_output="new\n", status="completed"),
+           item("item.completed", id="i3", type="command_execution", command="/bin/bash -lc 'touch /etc/x'", exit_code=1,
+                aggregated_output="Command denied by sandbox", status="failed"),
+           item("item.started", id="i5", type="command_execution", command="/bin/bash -lc 'make'", status="in_progress"))
+    r = workers.parse_codex(cx)
+    assert r["session"] == "T" and r["edits"] == ["/r/a.py"] and r["commands"] == ["cat a.py"] and r["error"] is None, r
+    assert r["denied"][0]["command"] == "touch /etc/x" and r["denied_last"] and r["steps"][-1]["state"] == "ACTIVE", r
+    r = workers.parse_codex(cx + J({"type": "error", "message": "Reconnecting..."},
+                                   item("item.completed", id="i4", type="agent_message", text="1. done"),
+                                   {"type": "turn.completed", "usage": {"input_tokens": 40, "cached_input_tokens": 16, "output_tokens": 12}}))
+    assert r["report"] == "1. done" and r["tokens"] == 52 and not r["denied_last"] and r["error"] is None, r
+    use = lambda i, name, inp: {"type": "assistant", "session_id": "S", "message": {"id": i, "content": [
+        {"type": "tool_use", "id": i, "name": name, "input": inp}]}}
+    ret = lambda i, text, err=False: {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": i, "content": text, "is_error": err}]}}
+    r = workers.parse_claude(J(use("1", "Write", {"file_path": "/r/b.py"}), ret("1", "ok"), use("2", "Bash", {"command": "ls"}),
+                               ret("2", "Exit code 1\nPermission denied", True), use("3", "Bash", {"command": "curl x"}),
+                               ret("3", "Permission for this tool use was denied.", True),
+                               {"type": "result", "result": "1. done", "is_error": False, "session_id": "S", "usage": {
+                                   "input_tokens": 40, "cache_read_input_tokens": 16, "output_tokens": 12}}))
+    assert r["edits"] == ["/r/b.py"] and r["commands"] == ["ls"] and [d["command"] for d in r["denied"]] == ["curl x"], r
+    assert r["tokens"] == 68 and r["report"] == "1. done" and r["session"] == "S", r
+    tool = lambda name, inp, **st: {"type": "tool_use", "sessionID": "O", "part": {"tool": name, "state": {
+        "status": "completed", "input": inp, **st}}}
+    oc = J(tool("write", {"filePath": "/r/a.py"}), tool("bash", {"command": "cat a.py"}),
+           tool("apply_patch", {"patchText": "*** Begin Patch\n*** Update File: c.py\n@@\n*** Add File: d.py\n+x\n*** End Patch"}),
+           {"type": "step_finish", "part": {"tokens": {"total": 13}}},
+           tool("read", {"filePath": "/etc/x"}, status="error", error="The user rejected permission to use this specific tool call."),
+           {"type": "step_finish", "part": {"tokens": {"total": 13}}})
+    r = workers.parse_opencode(oc)
+    assert r["edits"] == ["/r/a.py", "c.py", "d.py"] and r["tokens"] == 26 and r["session"] == "O", r
+    assert r["denied_last"] and r["report"] is None and r["commands"] == ["cat a.py"], r
+
+    W = workers.WORKERS
+    a, stdin = workers.argv(W["codex"], "P {model}")
+    assert stdin == "P {model}" and "-m" not in a and a[-1] == "-" and not any("{" in x for x in a), a
+    a, _ = workers.argv(W["codex"], "P", "gpt-x", "low", "T", network=True)
+    assert a[1:3] == ["exec", "resume"] and a[a.index("-m") + 1] == "gpt-x" and a[-2:] == ["T", "-"], a
+    assert 'model_reasoning_effort="low"' in a and "sandbox_workspace_write.network_access=true" in a, a
+    a, _ = workers.argv(W["claude"], "P", "haiku", commands=["pytest -q", "echo a, b"])
+    assert a[-3:] == ["--allowedTools", "Bash(pytest -q)", "Bash(echo a, b)"], a
+    a, stdin = workers.argv({"start": ["x", "-p", "{prompt}"]}, "use {model}", "m")
+    assert a[1:] == ["-p", "use {model}"] and stdin is None, a
+
+    saved, was = JOBS, {k: os.environ.pop(k, None) for k in ("DELEGATE_HOST", "DELEGATE_WORKER")}
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(os.path.realpath(d))
+        JOBS, repo, fake = d / "jobs", d / "r", d / "fake.sh"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "a.py").write_text("old\n")
+        # speaks codex's format; the round's brief (stdin) picks the behaviour
+        fake.write_text(f"""#!/bin/bash
+in=$(cat)
+echo '{{"type":"thread.started","thread_id":"T1"}}'
+[[ $in == *CRASH* ]] && {{ echo boom >&2; exit 3; }}
+[[ $in == *HANG* ]] && sleep 60
+[[ $in == *DENY* ]] && echo '{{"type":"item.completed","item":{{"type":"command_execution","command":"x","aggregated_output":"Command denied by sandbox","status":"failed"}}}}'
+[ "$DELEGATE_WORKER" = 1 ] || exit 9
+if [[ $in == *"cd "*"&& true"* ]]; then exit 8; fi
+echo new > a.py
+echo '{{"type":"item.completed","item":{{"type":"file_change","status":"completed","changes":[{{"path":"{repo}/a.py"}}]}}}}'
+echo "{{\\"type\\":\\"item.completed\\",\\"item\\":{{\\"type\\":\\"agent_message\\",\\"text\\":\\"1. done $*\\"}}}}"
+echo '{{"type":"turn.completed","usage":{{"input_tokens":'$(( $# * 10 ))',"output_tokens":0}}}}'
+""")
+        fake.chmod(0o755)
+        (d / "workers.json").write_text(json.dumps({
+            "fake": {"start": [str(fake), "{options}"], "resume": [str(fake), "{session}", "{options}"],
+                     "options": [["-m", "{model}"]], "format": "codex", "tiers": {"haiku": "cheap"}},
+            "plain": {"start": ["bash", "-c", "echo new2 > a.py; echo 1. done"]},
+            "dies": {"start": ["bash", "-c", "echo not signed in; exit 1"]},
+            "gone": {"start": ["no-such-cli-xyz"]}}))
+        def go(brief="Do it.", **k):
+            return delegate_start(brief, str(repo), ["a.py"], **{"backend": "fake", "model": "haiku", "checks": ["true"], "lend": [], **k})
+        def finish(job):
+            end = time.time() + 20
+            while delegate_status(job)["state"] == "running" and time.time() < end:
+                time.sleep(0.05)
+            return delegate_verdict(job)
+        try:
+            j = go()
+            v = finish(j["job"])
+            assert v["state"] == "done" and v["clean"] and v["edits"] == ["a.py"] and v["unattributed"] == [], v
+            assert v["report"] == "1. done -m cheap" and v["tokens"] == 20, v  # tier -> the worker's own model
+            assert delegate_resume(j["job"], "Again.")["round"] == 2
+            v = finish(j["job"])
+            assert v["report"] == "1. done T1 -m cheap" and v["round"] == 2, v
+            assert v["tokens"] == 30, v  # codex counts per session: the last total, not the sum
+            assert delegate_discard(j["job"])["restored"] == ["a.py"] and (repo / "a.py").read_text() == "old\n"
+            j = go("DENY")
+            v = finish(j["job"])
+            assert not v["clean"] and v["denied"][0]["command"] == "x", v
+            delegate_resume(j["job"], "Do without it.")
+            v = finish(j["job"])
+            assert v["clean"] and "denied" not in v, v  # round 2 got past it
+            v = finish(go("CRASH", model="default")["job"])
+            assert v["state"] == "failed" and "code 3" in v["worker_error"] and v["stderr"] == "boom" and not v["clean"], v
+            v = finish(go(backend="dies", model="default")["job"])
+            assert v["state"] == "failed" and v["report"] and v["all_checks_pass"] and not v["clean"], v
+            j = go("HANG")
+            assert delegate_status(j["job"])["state"] == "running" and "still running" in delegate_resume(j["job"], "x")["error"]
+            assert delegate_cancel(j["job"])["state"] == "cancelled"
+            j = go(backend="plain", model="default")
+            v = finish(j["job"])  # no edit log: said so, and not held against the worker
+            assert v["clean"] and v["attribution"] and "not_from_worker_edits" not in v and v["report"] == "1. done", v
+            assert "files" in delegate_discard(j["job"])["error"] and "no fix-up" in delegate_resume(j["job"], "x")["error"]
+            assert delegate_discard(j["job"], files=["a.py"])["restored"] == ["a.py"]
+            assert "not installed" in go(backend="gone")["error"] and "must be one of" in go(backend="nope")["error"]
+            assert "checks" in go(checks=None)["error"] and "agy only" in go(mcp=["x"])["error"]
+            assert "tier" in go(model=None)["error"]
+            os.environ["DELEGATE_HOST"] = "codex"
+            assert "backend is required" in go(backend=None)["error"] and "Agent tool" in go(backend="subagent")["error"]
+            w = delegate_workers()
+            assert w["host"] == "codex" and not w["workers"]["subagent"]["available"] and w["workers"]["fake"]["path"], w
+            os.environ["DELEGATE_WORKER"] = "1"
+            assert "do the work yourself" in go()["error"]
+            for bad in ({"agy": {"start": ["x"]}}, {"x": {}}, {"x": {"start": ["x"], "format": "nope"}}):
+                (d / "workers.json").write_text(json.dumps(bad))
+                assert "error" in delegate_workers(), bad
+        finally:
+            JOBS = saved
+            for k, val in was.items():
+                os.environ.pop(k, None)
+                if val is not None:
+                    os.environ[k] = val
 
 
 def _selftest_scoreboard():
@@ -1763,12 +2095,13 @@ def watch_cli(job=None):
     m = _load(job)
     icons = {"view_file": ("📄", "dim"), "list_dir": ("📁", "dim"), "grep_search": ("🔍", "dim"),
              "search_web": ("🔎", "cyan"), "read_url_content": ("🌐", "cyan"),
-             "run_command": ("▶", "yellow"), "command_status": ("⏱", "dim")}
+             "run_command": ("▶", "yellow"), "command": ("▶", "yellow"), "command_status": ("⏱", "dim")}
     icons.update({t: ("✎", "green") for t in WRITE_TOOLS | {"write_file"}})
+    icons.update({t: ("✎", "green") for t in ("edit", "write", "apply_patch", "Edit", "Write")})
     icons.update({"read_file": ("📄", "dim")})
     first = next((ln for ln in m["brief"].splitlines() if ln.strip() and not ln.startswith("#")), "")
     con.print(Panel(Text.assemble((f"{job}\n", "bold"), (f"{m['model']}  ·  {m['cwd'].replace(str(Path.home()), '~')}\n", "cyan"),
-                                  (first[:110], "dim")), title="agy job", border_style="blue", expand=False))
+                                  (first[:110], "dim")), title=f"{m.get('backend') or 'agy'} job", border_style="blue", expand=False))
 
     def stamp():
         r = m["rounds"][-1]
@@ -1815,13 +2148,15 @@ def watch_cli(job=None):
     con.print(Panel(facts, title="result", border_style=color, expand=False))
     body = s["report"] or s.get("hint") or s.get("stderr") or ""
     if body:
-        con.print(Panel(Text(body.strip()), title="agy's report", border_style="dim"))
+        con.print(Panel(Text(body.strip()), title="worker's report", border_style="dim"))
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["selftest"]:
         selftest()
     elif sys.argv[1:] == ["usage"]:
         print(json.dumps(delegate_usage(), indent=1))
+    elif sys.argv[1:] == ["workers"]:
+        print(json.dumps(delegate_workers()["workers"], indent=1))
     elif sys.argv[1:2] == ["watch"]:
         try:
             watch_cli(sys.argv[2] if len(sys.argv) > 2 else None)
